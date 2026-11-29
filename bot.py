@@ -1,22 +1,29 @@
 import asyncio
 import os
 import json
+import re
 from pathlib import Path
 from datetime import datetime
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import ChatJoinRequest, Message, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton, MenuButtonWebApp, MenuButtonCommands, WebAppInfo, InputMediaPhoto, InputMediaVideo, InputMediaDocument
+from aiogram.types import (
+    Message, ChatJoinRequest, ChatMemberUpdated, 
+    InlineKeyboardMarkup, InlineKeyboardButton, 
+    MenuButtonWebApp, MenuButtonCommands, WebAppInfo,
+    InputMediaPhoto, InputMediaVideo
+)
 from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiohttp import web
 
 # --- НАСТРОЙКИ ---
-WELCOME_TOKEN = os.getenv("WELCOME_BOT_TOKEN")
-PORT = int(os.getenv("PORT", 8080)) 
-SOURCE_CHANNEL_ID = -1004306238403
-INVITE_LINK = "https://t.me/+ТВОЯ_ССЫЛКА_В_КАНАЛ" 
+TOKEN = os.getenv("WELCOME_BOT_TOKEN")  # Токен бота-приветствователя
+PORT = int(os.getenv("PORT", 8080))
+SOURCE_CHANNEL_ID = -1004306238403  # ID канала, откуда берем заявки
+INVITE_LINK = "https://t.me/+x3Ng-8RSvzkyOTM6" # Ссылка на канал для FOMO
 
-ADMIN_ID = 8720671692 
+# ТВОЙ ID (только ты видишь кнопку настроек)
+ADMIN_ID = 8720671692
 
-bot = Bot(token=WELCOME_TOKEN)
+bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 data_dir = Path("/app/data")
@@ -27,17 +34,20 @@ PENDING_FILE = data_dir / "pending.json"
 # --- ФАЙЛЫ ---
 def load_json(file):
     if file.exists():
-        with open(file, "r", encoding="utf-8") as f: return json.load(f)
+        with open(file, "r", encoding="utf-8") as f:
+            return json.load(f)
     return {}
 
 def save_json(file, data):
-    with open(file, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
+    with open(file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
-# --- ОТПРАВКА СООБЩЕНИЙ (С ПОДДЕРЖКОЙ АЛЬБОМОВ) ---
+# --- ОТПРАВКА СООБЩЕНИЙ ---
 async def send_msg(chat_id, msg_data, name, username):
     text = msg_data.get("text", "").replace("{name}", name).replace("{username}", f"@{username}" if username else "")
     media_str = msg_data.get("media_url", "").strip()
     
+    # Собираем кнопки
     kb = None
     buttons = msg_data.get("buttons", [])
     if buttons:
@@ -48,76 +58,85 @@ async def send_msg(chat_id, msg_data, name, username):
         if inline_buttons:
             kb = InlineKeyboardMarkup(inline_keyboard=inline_buttons)
 
-    media_list = [m.strip() for m in media_str.split(",") if m.strip()]
-
-    try:
-        if len(media_list) == 0:
-            # Только текст
-            await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-        
-        elif len(media_list) == 1:
-            # Одно фото или видео
-            media = media_list[0]
-            try:
-                # Пробуем отправить как фото
-                await bot.send_photo(chat_id=chat_id, photo=media, caption=text, reply_markup=kb, parse_mode="HTML")
-            except:
-                try:
-                    # Если не вышло - пробуем как видео
-                    await bot.send_video(chat_id=chat_id, video=media, caption=text, reply_markup=kb, parse_mode="HTML")
-                except:
-                    # Если вообще не вышло - шлем просто текст
-                    await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-        
-        else:
-            # Несколько файлов (Альбом)
-            # Сначала отправляем текст с кнопками
-            await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-            
-            # Потом собираем альбом
-            media_group = []
-            for m in media_list:
-                if m.startswith("AgAC") or m.startswith("http"): # Предполагаем фото
-                    media_group.append(InputMediaPhoto(media=m))
-                elif m.startswith("BAAC") or "video" in m: # Предполагаем видео
-                    media_group.append(InputMediaVideo(media=m))
-                else:
-                    media_group.append(InputMediaDocument(media=m))
-            
-            # Telegram разрешает максимум 10 файлов в одном альбоме
-            if media_group:
-                await bot.send_media_group(chat_id, media=media_group[:10])
-
-    except Exception as e:
-        print(f"Ошибка отправки {chat_id}: {e}")
-
-# --- ОБРАБОТЧИК МЕДИА ДЛЯ АДМИНА (ПОЛУЧЕНИЕ FILE_ID) ---
-@dp.message(F.photo | F.video | F.document)
-async def handle_admin_media(message: Message):
-    if message.from_user.id != ADMIN_ID: return
-    
-    # Если это альбом - игнорируем, чтобы не спамить
-    if message.media_group_id:
+    if not media_str:
+        try:
+            await bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as e:
+            print(f"Ошибка отправки текста {chat_id}: {e}")
         return
 
-    file_id = None
-    if message.photo: file_id = message.photo[-1].file_id
-    elif message.video: file_id = message.video.file_id
-    elif message.document: file_id = message.document.file_id
+    # Поддержка нескольких медиа (через запятую)
+    media_items = [m.strip() for m in media_str.split(',') if m.strip()]
 
-    if file_id:
-        await message.reply(
-            f"✅ <b>Медиа получено!</b>\n\nСкопируй этот код и вставь в поле «Ссылка на картинку» в админке:\n\n<code>{file_id}</code>", 
-            parse_mode="HTML"
-        )
+    # Если один элемент - отправляем как обычно
+    if len(media_items) == 1:
+        item = media_items[0]
+        try:
+            # Если это ссылка на пост в ТГ (пересылка)
+            if item.startswith("https://t.me/") and not item.endswith(('.jpg', '.png', '.mp4', '.jpeg')):
+                parts = item.split('/')
+                msg_id = int(parts[-1])
+                chat_from = "/".join(parts[:-1]).replace("https://t.me/c/", "-100").replace("https://t.me/", "@")
+                await bot.copy_message(
+                    chat_id=chat_id, from_chat_id=chat_from, message_id=msg_id, 
+                    caption=text, reply_markup=kb, parse_mode="HTML"
+                )
+                return
+            # Если обычная картинка
+            await bot.send_photo(chat_id=chat_id, photo=item, caption=text, reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception as e:
+            print(f"Ошибка отправки одного медиа: {e}. Пробуем как альбом.")
 
-# --- ЗАЯВКИ И ВСТУПЛЕНИЯ ---
+    # --- ЛОГИКА АЛЬБОМА (Если несколько элементов) ---
+    media_group = []
+    video_item = None
+
+    for item in media_items:
+        if item.startswith("https://t.me/"):
+            try:
+                parts = item.split('/')
+                msg_id = int(parts[-1])
+                chat_from = "/".join(parts[:-1]).replace("https://t.me/c/", "-100").replace("https://t.me/", "@")
+                await bot.copy_message(chat_id, chat_from, msg_id)
+            except Exception as e:
+                print(f"Ошибка копирования поста из альбома: {e}")
+            continue
+
+        if item.endswith(('.mp4', '.mov')) or 'video' in item:
+            video_item = item
+        else:
+            media_group.append(InputMediaPhoto(media=item))
+
+    if video_item:
+        try:
+            await bot.send_video(chat_id=chat_id, video=video_item, caption=text, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            print(f"Ошибка отправки видео: {e}")
+    
+    if media_group:
+        if len(media_group) == 1:
+            await bot.send_photo(chat_id=chat_id, photo=media_group[0].media, reply_markup=kb if not video_item else None, parse_mode="HTML")
+        else:
+            if not video_item and text:
+                media_group[0].caption = text
+                media_group[0].parse_mode = "HTML"
+            try:
+                await bot.send_media_group(chat_id=chat_id, media=media_group)
+                if video_item and kb:
+                    await bot.send_message(chat_id, "👇", reply_markup=kb)
+            except Exception as e:
+                print(f"Ошибка отправки альбома: {e}")
+
+# --- ЛОГИКА ПРИВЕТСТВИЙ ---
 @dp.chat_join_request()
 async def handle_join_request(update: ChatJoinRequest):
-    if update.chat.id != SOURCE_CHANNEL_ID: return
+    if update.chat.id != SOURCE_CHANNEL_ID: 
+        return
     
     settings = load_json(WELCOME_FILE)
-    if not settings.get("enabled", False): return
+    if not settings.get("enabled", False): 
+        return
 
     user = update.from_user
     name = user.first_name
@@ -140,7 +159,9 @@ async def handle_join_request(update: ChatJoinRequest):
 
 @dp.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION))
 async def handle_user_join(update: ChatMemberUpdated):
-    if update.chat.id != SOURCE_CHANNEL_ID: return
+    if update.chat.id != SOURCE_CHANNEL_ID: 
+        return
+    # Если человек зашел - удаляем его из "ожидающих", чтобы повторка не пришла
     user_id = str(update.new_chat_member.user.id)
     pending = load_json(PENDING_FILE)
     if user_id in pending:
@@ -149,9 +170,11 @@ async def handle_user_join(update: ChatMemberUpdated):
 
 async def run_chain(user_id, name, username, messages):
     for msg in messages:
-        if not msg.get("enabled", True): continue
+        if not msg.get("enabled", True): 
+            continue
         delay = msg.get("delay", 0)
-        if delay > 0: await asyncio.sleep(delay)
+        if delay > 0: 
+            await asyncio.sleep(delay)
         await send_msg(user_id, msg, name, username)
 
 async def run_fomo(user_id, name, username, delay, text):
@@ -160,7 +183,10 @@ async def run_fomo(user_id, name, username, delay, text):
     if str(user_id) in pending:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔥 Занять место", url=INVITE_LINK)]])
         try:
-            await bot.send_message(user_id, text.replace("{name}", name), reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+            await bot.send_message(
+                user_id, text.replace("{name}", name), reply_markup=kb, 
+                parse_mode="HTML", disable_web_page_preview=True
+            )
         except Exception as e:
             print(f"Ошибка FOMO: {e}")
         del pending[str(user_id)]
@@ -177,7 +203,7 @@ async def cmd_start(message: Message):
     else:
         await message.answer("Привет! Твоя заявка скоро будет рассмотрена.")
 
-# --- API ---
+# --- API ДЛЯ АДМИНКИ ---
 async def handle_get_welcome(request):
     return web.json_response(load_json(WELCOME_FILE), headers={"Access-Control-Allow-Origin": "*"})
 
@@ -198,7 +224,8 @@ async def handle_test_welcome(request):
         data = await request.json()
         user_id = data.get("user_id")
         msg_data = data.get("message")
-        if int(user_id) != ADMIN_ID: return web.json_response({"status": "error"}, status=403, headers={"Access-Control-Allow-Origin": "*"})
+        if int(user_id) != ADMIN_ID: 
+            return web.json_response({"status": "error"}, status=403, headers={"Access-Control-Allow-Origin": "*"})
         await send_msg(user_id, msg_data, "Тест", "test")
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
@@ -211,10 +238,12 @@ async def main():
     app.router.add_options('/api/welcome', handle_save_welcome)
     app.router.add_post('/api/test', handle_test_welcome)
     app.router.add_options('/api/test', handle_test_welcome)
+    
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', PORT)
     await site.start()
+    
     await bot.delete_webhook(drop_pending_updates=True)
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await dp.start_polling(bot)
