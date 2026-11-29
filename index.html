@@ -6,14 +6,7 @@
     <title>Welcome Manager</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <style>
-        :root { 
-            --bg: var(--tg-theme-bg-color, #121212); 
-            --card: var(--tg-theme-secondary-bg-color, #1e1e1e); 
-            --text: var(--tg-theme-text-color, #fff); 
-            --hint: var(--tg-theme-hint-color, #888); 
-            --btn: var(--tg-theme-button-color, #2ea6ff); 
-            --success: #2ecc71; 
-        }
+        :root { --bg: var(--tg-theme-bg-color, #121212); --card: var(--tg-theme-secondary-bg-color, #1e1e1e); --text: var(--tg-theme-text-color, #fff); --hint: var(--tg-theme-hint-color, #888); --btn: var(--tg-theme-button-color, #2ea6ff); --success: #2ecc71; }
         body { font-family: -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 16px; padding-bottom: 80px; }
         
         .card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 12px; border: 1px solid rgba(255,255,255,0.05); transition: opacity 0.3s; }
@@ -123,7 +116,7 @@
                         
                         <textarea onchange="updateMsgText(${index}, this.value)" placeholder="Текст сообщения...">${msg.text || ''}</textarea>
                         
-                        <input type="text" placeholder="Ссылки на посты/медиа (через запятую)" value="${msg.media_url || ''}" onchange="updateMsgMedia(${index}, this.value)">
+                        <input type="text" placeholder="Вставь ID видео (через запятую)" value="${msg.media_url || ''}" onchange="updateMsgMedia(${index}, this.value)">
                         
                         <textarea placeholder="Кнопки (Текст | https://ссылка). Каждая с новой строки." onchange="updateMsgButtons(${index}, this.value)" style="min-height: 50px; font-size: 12px;">${btnString}</textarea>
                         
@@ -146,15 +139,8 @@
             setTimeout(() => { t.style.opacity = 0; }, 1500);
         }
 
-        // FOMO
-        function toggleFomo() {
-            welcomeData.fomo.enabled = document.getElementById('fomo-enabled').checked;
-            saveWelcome();
-        }
-        function updateFomo(key, val) {
-            welcomeData.fomo[key] = key === 'delay' ? parseInt(val) : val;
-            saveWelcome();
-        }
+        function toggleFomo() { welcomeData.fomo.enabled = document.getElementById('fomo-enabled').checked; saveWelcome(); }
+        function updateFomo(key, val) { welcomeData.fomo[key] = key === 'delay' ? parseInt(val) : val; saveWelcome(); }
         async function testFomo() {
             const userId = tg.initDataUnsafe?.user?.id;
             if (!userId) return;
@@ -167,7 +153,6 @@
             });
         }
 
-        // Действия с сообщениями
         function toggleWelcome() { welcomeData.enabled = document.getElementById('welcome-enabled').checked; saveWelcome(); }
         function toggleMsg(index, checked) { welcomeData.messages[index].enabled = checked; saveWelcome(); }
         function addWelcomeMessage() { welcomeData.messages.push({ text: "Привет, {name}!", delay: 0, media_url: "", buttons: [], enabled: true }); saveWelcome(); }
