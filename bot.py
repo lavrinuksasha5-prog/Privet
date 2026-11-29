@@ -36,11 +36,10 @@ def load_json(file):
 def save_json(file, data):
     with open(file, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
 
-# --- ОБРАБОТЧИК МЕДИА ОТ АДМИНА (ПОЛУЧЕНИЕ ID) ---
+# --- ПОЛУЧЕНИЕ ID ОТ АДМИНА ---
 @dp.message(F.video | F.photo | F.animation)
 async def handle_admin_media(message: Message):
-    if message.from_user.id != ADMIN_ID:
-        return
+    if message.from_user.id != ADMIN_ID: return
 
     file_id = None
     media_type = "Видео"
@@ -57,7 +56,7 @@ async def handle_admin_media(message: Message):
     if file_id:
         await message.reply(
             f"✅ <b>{media_type} получено!</b>\n\n"
-            f"Скопируй этот код и вставь в админку в поле медиа:\n\n"
+            f"Скопируй этот код:\n\n"
             f"<code>{file_id}</code>",
             parse_mode="HTML"
         )
@@ -82,12 +81,13 @@ async def send_msg(chat_id, msg_data, name, username):
         return
 
     media_items = [m.strip() for m in media_str.split(',') if m.strip()]
+    print(f"ПОЛУЧЕНЫ МЕДИА: {media_items}") # Вывод в логи
 
-    # --- ЛОГИКА ДЛЯ FILE_ID (КОГДА ТЫ КИДАЕШЬ ВИДЕО БОТУ) ---
-    if not media_items[0].startswith("http"):
+    # --- ЛОГИКА ДЛЯ FILE_ID (КОДЫ ОТ БОТА) ---
+    if len(media_items) > 0 and media_items[0].startswith("BAAC") or media_items[0].startswith("AgAC") or media_items[0].startswith("CAAC"):
+        print("ОПРЕДЕЛЕНО КАК FILE_ID. СБОРКА АЛЬБОМА...")
         media_group = []
         for item in media_items:
-            # Пытаемся добавить как видео (так как ты кидаешь видео)
             media_group.append(InputMediaVideo(media=item))
         
         if media_group:
@@ -97,18 +97,20 @@ async def send_msg(chat_id, msg_data, name, username):
                 await bot.send_media_group(chat_id=chat_id, media=media_group)
                 if kb:
                     await bot.send_message(chat_id, "👇", reply_markup=kb)
+                print("АЛЬБОМ УСПЕШНО ОТПРАВЛЕН!")
             except Exception as e:
-                print(f"Ошибка отправки альбома по ID: {e}")
-                # Если ошибка (например, один из ID - не видео), шлем по одному
+                print(f"ОШИБКА АЛЬБОМА: {e}")
+                # Если ошибка, отправляем по одному
                 for i, item in enumerate(media_items):
                     try:
                         await bot.send_video(chat_id, item, caption=text if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
                     except:
-                        await bot.send_photo(chat_id, item, caption=text if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
+                        pass
         return
 
-    # --- СТАРАЯ ЛОГИКА ДЛЯ ССЫЛОК (ОСТАВИМ НА ВСЯКИЙ) ---
+    # --- ЛОГИКА ДЛЯ ССЫЛОК ---
     if all(item.startswith("https://t.me/") for item in media_items):
+        print("ОПРЕДЕЛЕНО КАК ССЫЛКИ.")
         media_group = []
         for item in media_items:
             try:
@@ -141,7 +143,6 @@ async def send_msg(chat_id, msg_data, name, username):
 @dp.chat_join_request()
 async def handle_join_request(update: ChatJoinRequest):
     if update.chat.id != SOURCE_CHANNEL_ID: return
-    
     settings = load_json(WELCOME_FILE)
     if not settings.get("enabled", False): return
 
@@ -186,7 +187,6 @@ async def run_fomo(user_id, name, username, delay, text):
         del pending[str(user_id)]
         save_json(PENDING_FILE, pending)
 
-# --- КОМАНДА /start ---
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     if message.from_user.id == ADMIN_ID:
@@ -197,7 +197,6 @@ async def cmd_start(message: Message):
     else:
         await message.answer("Привет! Твоя заявка скоро будет рассмотрена.")
 
-# --- API ДЛЯ АДМИНКИ ---
 async def handle_get_welcome(request):
     return web.json_response(load_json(WELCOME_FILE), headers={"Access-Control-Allow-Origin": "*"})
 
