@@ -18,6 +18,7 @@ from aiogram.types import (
     ReplyKeyboardRemove,
     InputMediaPhoto,
     InputMediaVideo,
+    LinkPreviewOptions,
 )
 from aiohttp import web
 
@@ -38,6 +39,8 @@ data_dir = Path("/app/data")
 data_dir.mkdir(parents=True, exist_ok=True)
 WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
+
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # Состояние ожидания ввода от админа:
 # {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"fomo_text"|"fomo_delay", "idx": 0}
@@ -216,7 +219,7 @@ async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
             items_info.append(f"#{i} ({mtype}): <code>{fid}</code>")
 
     if not file_ids:
-        await bot.send_message(chat_id, "❌ В альбоме нет фото или видео.")
+        await bot.send_message(chat_id, "❌ В альбоме нет фото или видео.", link_preview_options=NO_PREVIEW)
         return
 
     joined_ids = ", ".join(file_ids)
@@ -235,6 +238,7 @@ async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
                 f"✅ Альбом ({len(file_ids)} шт.) привязан к <b>Сообщению #{idx + 1}</b>!",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
             return
 
@@ -243,12 +247,14 @@ async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
         f"✅ <b>Альбом собран ({len(file_ids)} шт.):</b>\n"
         f"<code>{joined_ids}</code>\n\n" + "\n".join(items_info),
         parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
     )
     if caption_html:
         await bot.send_message(
             chat_id,
             f"<b>Текст из альбома (HTML):</b>\n<code>{caption_html}</code>",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
 
 
@@ -290,11 +296,11 @@ async def send_msg(chat_id, msg_data, name, username):
                 text,
                 reply_markup=kb,
                 parse_mode="HTML",
-                disable_web_page_preview=True,
+                link_preview_options=NO_PREVIEW,
             )
             sent_ids.append(m.message_id)
         elif kb:
-            m = await bot.send_message(chat_id, "👇", reply_markup=kb)
+            m = await bot.send_message(chat_id, "👇", reply_markup=kb, link_preview_options=NO_PREVIEW)
             sent_ids.append(m.message_id)
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
@@ -341,7 +347,7 @@ async def send_msg(chat_id, msg_data, name, username):
                 text,
                 reply_markup=kb,
                 parse_mode="HTML",
-                disable_web_page_preview=True,
+                link_preview_options=NO_PREVIEW,
             )
             sent_ids.append(m.message_id)
             if delete_after > 0:
@@ -362,7 +368,7 @@ async def send_msg(chat_id, msg_data, name, username):
                     text=text or "👇",
                     reply_markup=kb,
                     parse_mode="HTML" if text else None,
-                    disable_web_page_preview=True,
+                    link_preview_options=NO_PREVIEW,
                 )
                 sent_ids.append(extra_msg.message_id)
         except Exception as e:
@@ -405,7 +411,7 @@ async def send_msg(chat_id, msg_data, name, username):
                     text=text or "👇",
                     reply_markup=kb,
                     parse_mode="HTML" if text else None,
-                    disable_web_page_preview=True,
+                    link_preview_options=NO_PREVIEW,
                 )
                 sent_ids.append(m2.message_id)
         except Exception as e:
@@ -437,11 +443,11 @@ async def send_msg(chat_id, msg_data, name, username):
                 text=text,
                 reply_markup=kb,
                 parse_mode="HTML",
-                disable_web_page_preview=True,
+                link_preview_options=NO_PREVIEW,
             )
             sent_ids.append(m2.message_id)
         elif kb:
-            m2 = await bot.send_message(chat_id=chat_id, text="👇", reply_markup=kb)
+            m2 = await bot.send_message(chat_id=chat_id, text="👇", reply_markup=kb, link_preview_options=NO_PREVIEW)
             sent_ids.append(m2.message_id)
     except Exception as e:
         print(f"ОШИБКА АЛЬБОМА: {e}")
@@ -455,17 +461,19 @@ async def send_msg(chat_id, msg_data, name, username):
 @dp.message(Command("menu"))
 async def cmd_start(message: Message):
     if not message.from_user or message.from_user.id != ADMIN_ID:
-        await message.answer("Привет! Твоя заявка скоро будет рассмотрена.")
+        await message.answer("Привет! Твоя заявка скоро будет рассмотрена.", link_preview_options=NO_PREVIEW)
         return
     data = load_welcome()
     await message.answer(
         "⚙️ <b>Управление приветствием</b>",
         parse_mode="HTML",
         reply_markup=ReplyKeyboardRemove(),
+        link_preview_options=NO_PREVIEW,
     )
     await message.answer(
         "Список сообщений цепочки:",
         reply_markup=build_main_menu_kb(data),
+        link_preview_options=NO_PREVIEW,
     )
 
 
@@ -484,6 +492,7 @@ async def handle_callbacks(callback: CallbackQuery):
         await callback.message.edit_text(
             "Список сообщений цепочки:",
             reply_markup=build_main_menu_kb(data),
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -510,6 +519,7 @@ async def handle_callbacks(callback: CallbackQuery):
             format_msg_summary(data["messages"][new_idx], new_idx),
             parse_mode="HTML",
             reply_markup=build_msg_menu_kb(data, new_idx),
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer("Добавлено")
         return
@@ -521,6 +531,7 @@ async def handle_callbacks(callback: CallbackQuery):
                 format_msg_summary(data["messages"][idx], idx),
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         await callback.answer()
         return
@@ -542,6 +553,7 @@ async def handle_callbacks(callback: CallbackQuery):
             f"✏️ Отправь новый текст для <b>Сообщению #{idx + 1}</b>.\n"
             "Можно прислать отформатированное сообщение или HTML (<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>). Переменные: <code>{name}</code>, <code>{username}</code>.",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -552,6 +564,7 @@ async def handle_callbacks(callback: CallbackQuery):
         await callback.message.answer(
             f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -562,6 +575,7 @@ async def handle_callbacks(callback: CallbackQuery):
         await callback.message.answer(
             f"⏱ Введи задержку в секундах (число) для <b>Сообщению #{idx + 1}</b>:",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -573,6 +587,7 @@ async def handle_callbacks(callback: CallbackQuery):
             f"⏳ Через сколько секунд удалить <b>Сообщению #{idx + 1}</b> после отправки?\n"
             "Введи число секунд (например: <code>60</code>) или <code>0</code>, чтобы отключить авто-удаление.",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -583,6 +598,7 @@ async def handle_callbacks(callback: CallbackQuery):
         await callback.message.answer(
             "🔗 Введи кнопки, каждая с новой строки в формате:\n<code>Текст кнопки | https://ссылка</code>\n\nЧтобы очистить кнопки — отправь <code>-</code>.",
             parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -602,6 +618,7 @@ async def handle_callbacks(callback: CallbackQuery):
         await callback.message.edit_text(
             "Список сообщений цепочки:",
             reply_markup=build_main_menu_kb(data),
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer("Удалено")
         return
@@ -612,6 +629,7 @@ async def handle_callbacks(callback: CallbackQuery):
             "🔥 <b>Настройки повторки (FOMO)</b>",
             parse_mode="HTML",
             reply_markup=build_fomo_menu_kb(data),
+            link_preview_options=NO_PREVIEW,
         )
         await callback.answer()
         return
@@ -625,20 +643,33 @@ async def handle_callbacks(callback: CallbackQuery):
 
     if cb_data == "fomo_edit_text":
         admin_state = {"mode": "fomo_text"}
-        await callback.message.answer("✏️ Отправь новый текст для FOMO (поддерживается HTML и <code>{name}</code>):", parse_mode="HTML")
+        await callback.message.answer(
+            "✏️ Отправь новый текст для FOMO (поддерживается HTML и <code>{name}</code>):",
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
         await callback.answer()
         return
 
     if cb_data == "fomo_edit_delay":
         admin_state = {"mode": "fomo_delay"}
-        await callback.message.answer("⏱ Введи задержку FOMO в минутах (число):")
+        await callback.message.answer(
+            "⏱ Введи задержку FOMO в минутах (число):",
+            link_preview_options=NO_PREVIEW,
+        )
         await callback.answer()
         return
 
     if cb_data == "fomo_test":
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔥 Занять место", url=INVITE_LINK)]])
         txt = (data["fomo"].get("text") or "Последний шанс!").replace("{name}", "Тест")
-        await bot.send_message(ADMIN_ID, txt, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        await bot.send_message(
+            ADMIN_ID,
+            txt,
+            reply_markup=kb,
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
         await callback.answer("Тест FOMO отправлен")
         return
 
@@ -679,12 +710,14 @@ async def handle_admin_media(message: Message):
                 f"✅ {label} привязан к <b>Сообщению #{idx + 1}</b>.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
             return
 
     await message.reply(
         f"✅ <b>{label} получено!</b>\n<code>{file_id}</code>",
         parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
     )
 
 
@@ -711,6 +744,7 @@ async def handle_admin_text_input(message: Message):
                 f"✅ Текст для <b>Сообщению #{idx + 1}</b> сохранён.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         return
 
@@ -724,6 +758,7 @@ async def handle_admin_text_input(message: Message):
                 f"✅ Медиа для <b>Сообщению #{idx + 1}</b> сохранено.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         return
 
@@ -732,7 +767,11 @@ async def handle_admin_text_input(message: Message):
         try:
             sec = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer("❌ Введи целое число секунд, например: <code>15</code>", parse_mode="HTML")
+            await message.answer(
+                "❌ Введи целое число секунд, например: <code>15</code>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
             return
         if 0 <= idx < len(data["messages"]):
             data["messages"][idx]["delay"] = sec
@@ -742,6 +781,7 @@ async def handle_admin_text_input(message: Message):
                 f"✅ Задержка <b>{sec} сек</b> сохранена.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         return
 
@@ -750,7 +790,11 @@ async def handle_admin_text_input(message: Message):
         try:
             sec = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer("❌ Введи целое число секунд, например: <code>60</code> или <code>0</code>", parse_mode="HTML")
+            await message.answer(
+                "❌ Введи целое число секунд, например: <code>60</code> или <code>0</code>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
             return
         if 0 <= idx < len(data["messages"]):
             data["messages"][idx]["delete_after"] = sec
@@ -761,6 +805,7 @@ async def handle_admin_text_input(message: Message):
                 f"✅ Авто-удаление: {info}.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         return
 
@@ -782,6 +827,7 @@ async def handle_admin_text_input(message: Message):
                 f"✅ Кнопок сохранено: <b>{len(buttons)}</b>.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
+                link_preview_options=NO_PREVIEW,
             )
         return
 
@@ -789,19 +835,32 @@ async def handle_admin_text_input(message: Message):
         data["fomo"]["text"] = message.html_text or message.text
         save_welcome(data)
         admin_state = None
-        await message.answer("✅ Текст FOMO сохранён.", reply_markup=build_fomo_menu_kb(data))
+        await message.answer(
+            "✅ Текст FOMO сохранён.",
+            reply_markup=build_fomo_menu_kb(data),
+            link_preview_options=NO_PREVIEW,
+        )
         return
 
     if mode == "fomo_delay":
         try:
             mins = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer("❌ Введи целое число минут, например: <code>30</code>", parse_mode="HTML")
+            await message.answer(
+                "❌ Введи целое число минут, например: <code>30</code>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
             return
         data["fomo"]["delay"] = mins
         save_welcome(data)
         admin_state = None
-        await message.answer(f"✅ Задержка FOMO: <b>{mins} мин</b>.", parse_mode="HTML", reply_markup=build_fomo_menu_kb(data))
+        await message.answer(
+            f"✅ Задержка FOMO: <b>{mins} мин</b>.",
+            parse_mode="HTML",
+            reply_markup=build_fomo_menu_kb(data),
+            link_preview_options=NO_PREVIEW,
+        )
         return
 
 
@@ -868,7 +927,7 @@ async def run_fomo(user_id, name, username, delay, text):
                 (text or "").replace("{name}", name),
                 reply_markup=kb,
                 parse_mode="HTML",
-                disable_web_page_preview=True,
+                link_preview_options=NO_PREVIEW,
             )
         except Exception as e:
             print(f"Ошибка FOMO: {e}")
