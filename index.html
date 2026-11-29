@@ -6,37 +6,133 @@
     <title>Welcome Manager</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <style>
-        :root { --bg: var(--tg-theme-bg-color, #121212); --card: var(--tg-theme-secondary-bg-color, #1e1e1e); --text: var(--tg-theme-text-color, #fff); --hint: var(--tg-theme-hint-color, #888); --btn: var(--tg-theme-button-color, #2ea6ff); --success: #2ecc71; }
-        body { font-family: -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 16px; padding-bottom: 80px; }
-        
-        .card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 12px; border: 1px solid rgba(255,255,255,0.05); transition: opacity 0.3s; }
+        :root {
+            --bg: var(--tg-theme-bg-color, #121212);
+            --card: var(--tg-theme-secondary-bg-color, #1e1e1e);
+            --text: var(--tg-theme-text-color, #fff);
+            --hint: var(--tg-theme-hint-color, #888);
+            --btn: var(--tg-theme-button-color, #2ea6ff);
+            --success: #2ecc71;
+        }
+        body {
+            font-family: -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            margin: 0;
+            padding: 16px;
+            padding-bottom: 80px;
+        }
+        .card {
+            background: var(--card);
+            border-radius: 16px;
+            padding: 16px;
+            margin-bottom: 12px;
+            border: 1px solid rgba(255,255,255,0.05);
+            transition: opacity 0.3s;
+        }
         .card.disabled { opacity: 0.5; }
-        
-        .switch-container { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
-        .switch { position: relative; display: inline-block; width: 44px; height: 24px; }
+        .switch-container {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        .switch {
+            position: relative;
+            display: inline-block;
+            width: 44px;
+            height: 24px;
+        }
         .switch input { opacity: 0; width: 0; height: 0; }
-        .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #555; transition: .4s; border-radius: 34px; }
-        .slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%; }
+        .slider {
+            position: absolute;
+            cursor: pointer;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background-color: #555;
+            transition: .4s;
+            border-radius: 34px;
+        }
+        .slider:before {
+            position: absolute;
+            content: "";
+            height: 18px;
+            width: 18px;
+            left: 3px;
+            bottom: 3px;
+            background-color: white;
+            transition: .4s;
+            border-radius: 50%;
+        }
         input:checked + .slider { background-color: var(--success); }
         input:checked + .slider:before { transform: translateX(20px); }
 
-        textarea, input[type="text"], input[type="number"] { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.1); background: var(--bg); color: var(--text); font-size: 14px; box-sizing: border-box; margin-bottom: 8px; }
+        textarea, input[type="text"], input[type="number"] {
+            width: 100%;
+            padding: 12px;
+            border-radius: 10px;
+            border: 1px solid rgba(255,255,255,0.1);
+            background: var(--bg);
+            color: var(--text);
+            font-size: 14px;
+            box-sizing: border-box;
+            margin-bottom: 8px;
+        }
         textarea { min-height: 80px; font-family: monospace; resize: vertical; }
-        
-        .btn { width: 100%; padding: 14px; border: none; border-radius: 12px; font-weight: 700; font-size: 16px; cursor: pointer; margin-top: 10px; }
+
+        .btn {
+            width: 100%;
+            padding: 14px;
+            border: none;
+            border-radius: 12px;
+            font-weight: 700;
+            font-size: 16px;
+            cursor: pointer;
+            margin-top: 10px;
+        }
         .btn-primary { background: var(--success); color: #fff; }
         .btn-test { background: rgba(255,255,255,0.1); color: var(--text); padding: 10px; font-size: 14px; margin-top: 8px; }
-        .btn-delete { background: rgba(231, 76, 60, 0.15); color: #e74c3c; padding: 8px 12px; font-size: 13px; font-weight: 600; border-radius: 8px; width: auto; flex: none; margin-top: 0; }
-        
+        .btn-delete {
+            background: rgba(231, 76, 60, 0.15);
+            color: #e74c3c;
+            padding: 8px 12px;
+            font-size: 13px;
+            font-weight: 600;
+            border-radius: 8px;
+            width: auto;
+            flex: none;
+            margin-top: 0;
+        }
+
         .header { font-size: 20px; font-weight: 700; margin-bottom: 16px; text-align: center; }
-        .sub-header { font-size: 12px; color: var(--hint); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
-        
-        #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--success); color: white; padding: 10px 20px; border-radius: 20px; font-weight: 600; opacity: 0; transition: opacity 0.3s; pointer-events: none; z-index: 999; }
+        .sub-header {
+            font-size: 12px;
+            color: var(--hint);
+            margin-bottom: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        #toast {
+            position: fixed;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: var(--success);
+            color: white;
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-weight: 600;
+            opacity: 0;
+            transition: opacity 0.3s;
+            pointer-events: none;
+            z-index: 999;
+        }
     </style>
 </head>
 <body>
     <div class="header">⚙️ Приветствие</div>
-    
+
     <div class="switch-container">
         <div style="font-weight: 600; font-size: 16px;">Главный выключатель</div>
         <label class="switch">
@@ -46,7 +142,7 @@
     </div>
 
     <div id="welcome-messages-list"></div>
-    
+
     <button class="btn btn-primary" onclick="addWelcomeMessage()">➕ Добавить сообщение</button>
 
     <!-- БЛОК FOMO -->
@@ -67,8 +163,9 @@
     <div id="toast">Сохранено!</div>
 
     <script>
-        const tg = window.Telegram.WebApp; tg.expand();
-        const API_URL = "https://worker-production-01e3.up.railway.app"; 
+        const tg = window.Telegram.WebApp;
+        tg.expand();
+        const API_URL = "https://worker-production-01e3.up.railway.app";
         let welcomeData = { enabled: false, messages: [], fomo: { enabled: false, delay: 0, text: "" } };
 
         async function fetchWelcome() {
@@ -77,14 +174,16 @@
                 welcomeData = await res.json();
                 if (!welcomeData.messages) welcomeData.messages = [];
                 if (!welcomeData.fomo) welcomeData.fomo = { enabled: false, delay: 0, text: "" };
-                
+
                 document.getElementById('welcome-enabled').checked = welcomeData.enabled || false;
                 document.getElementById('fomo-enabled').checked = welcomeData.fomo.enabled || false;
                 document.getElementById('fomo-delay').value = welcomeData.fomo.delay || '';
                 document.getElementById('fomo-text').value = welcomeData.fomo.text || '';
-                
+
                 renderWelcomeMessages();
-            } catch (e) { console.error("Ошибка загрузки", e); }
+            } catch (e) {
+                console.error("Ошибка загрузки", e);
+            }
         }
 
         function renderWelcomeMessages() {
@@ -99,8 +198,8 @@
                 if (msg.buttons && msg.buttons.length > 0) {
                     btnString = msg.buttons.map(b => `${b.text} | ${b.url}`).join("\n");
                 }
-                const isEnabled = msg.enabled !== false; 
-                
+                const isEnabled = msg.enabled !== false;
+
                 html += `
                     <div class="card ${isEnabled ? '' : 'disabled'}" style="border-left: 4px solid ${isEnabled ? 'var(--btn)' : '#555'};">
                         <div class="sub-header">
@@ -113,13 +212,13 @@
                             </div>
                             <button class="btn-delete" onclick="removeWelcomeMessage(${index})">Удалить</button>
                         </div>
-                        
-                        <textarea onchange="updateMsgText(${index}, this.value)" placeholder="Текст сообщения...">${msg.text || ''}</textarea>
-                        
-                        <input type="text" placeholder="Вставь ID видео (через запятую)" value="${msg.media_url || ''}" onchange="updateMsgMedia(${index}, this.value)">
-                        
-                        <textarea placeholder="Кнопки (Текст | https://ссылка). Каждая с новой строки." onchange="updateMsgButtons(${index}, this.value)" style="min-height: 50px; font-size: 12px;">${btnString}</textarea>
-                        
+
+                        <textarea oninput="updateMsgTextLive(${index}, this.value)" onchange="saveWelcome()" placeholder="Текст сообщения...">${msg.text || ''}</textarea>
+
+                        <input type="text" placeholder="Вставь ID видео/фото (через запятую)" value="${msg.media_url || ''}" oninput="updateMsgMediaLive(${index}, this.value)" onchange="saveWelcome()">
+
+                        <textarea placeholder="Кнопки (Текст | https://ссылка). Каждая с новой строки." oninput="updateMsgButtonsLive(${index}, this.value)" onchange="saveWelcome()" style="min-height: 50px; font-size: 12px;">${btnString}</textarea>
+
                         <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 8px;">
                             <div style="display: flex; align-items: center; gap: 8px;">
                                 <span style="font-size: 13px; color: var(--hint);">Задержка (сек):</span>
@@ -139,37 +238,79 @@
             setTimeout(() => { t.style.opacity = 0; }, 1500);
         }
 
-        function toggleFomo() { welcomeData.fomo.enabled = document.getElementById('fomo-enabled').checked; saveWelcome(); }
-        function updateFomo(key, val) { welcomeData.fomo[key] = key === 'delay' ? parseInt(val) : val; saveWelcome(); }
+        function toggleFomo() {
+            welcomeData.fomo.enabled = document.getElementById('fomo-enabled').checked;
+            saveWelcome();
+        }
+        function updateFomo(key, val) {
+            welcomeData.fomo[key] = key === 'delay' ? (parseInt(val, 10) || 0) : val;
+            saveWelcome();
+        }
         async function testFomo() {
             const userId = tg.initDataUnsafe?.user?.id;
             if (!userId) return;
-            tg.showAlert("Тест FOMO отправлен");
-            const msg = { text: welcomeData.fomo.text || "Последний шанс!", buttons: [{text: "Зайти", url: "https://t.me"}] };
-            await fetch(`${API_URL}/api/test`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ user_id: userId, message: msg })
-            });
+            const msg = {
+                text: welcomeData.fomo.text || "Последний шанс!",
+                buttons: [{ text: "Зайти", url: "https://t.me" }]
+            };
+            try {
+                const res = await fetch(`${API_URL}/api/test`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: userId, message: msg })
+                });
+                if (res.ok) {
+                    tg.showAlert("Тест FOMO отправлен");
+                } else {
+                    tg.showAlert("Ошибка теста FOMO");
+                }
+            } catch (e) {
+                tg.showAlert("Ошибка сети");
+            }
         }
 
-        function toggleWelcome() { welcomeData.enabled = document.getElementById('welcome-enabled').checked; saveWelcome(); }
-        function toggleMsg(index, checked) { welcomeData.messages[index].enabled = checked; saveWelcome(); }
-        function addWelcomeMessage() { welcomeData.messages.push({ text: "Привет, {name}!", delay: 0, media_url: "", buttons: [], enabled: true }); saveWelcome(); }
-        function removeWelcomeMessage(index) { if(!confirm("Удалить это сообщение?")) return; welcomeData.messages.splice(index, 1); saveWelcome(); }
-        function updateMsgText(index, val) { welcomeData.messages[index].text = val; saveWelcome(); }
-        function updateMsgMedia(index, val) { welcomeData.messages[index].media_url = val; saveWelcome(); }
-        function updateMsgDelay(index, val) { welcomeData.messages[index].delay = parseInt(val) || 0; saveWelcome(); }
-        function updateMsgButtons(index, val) {
-            const buttons = val.split('\n').filter(l => l.trim()).map(line => {
-                const parts = line.split('|');
-                return parts.length === 2 ? { text: parts[0].trim(), url: parts[1].trim() } : null;
-            }).filter(Boolean);
-            welcomeData.messages[index].buttons = buttons;
+        function toggleWelcome() {
+            welcomeData.enabled = document.getElementById('welcome-enabled').checked;
             saveWelcome();
         }
+        function toggleMsg(index, checked) {
+            welcomeData.messages[index].enabled = checked;
+            saveWelcome();
+        }
+        function addWelcomeMessage() {
+            welcomeData.messages.push({
+                text: "Привет, {name}!",
+                delay: 0,
+                media_url: "",
+                buttons: [],
+                enabled: true
+            });
+            saveWelcome();
+        }
+        function removeWelcomeMessage(index) {
+            if (!confirm("Удалить это сообщение?")) return;
+            welcomeData.messages.splice(index, 1);
+            saveWelcome();
+        }
+        function updateMsgTextLive(index, val) {
+            welcomeData.messages[index].text = val;
+        }
+        function updateMsgMediaLive(index, val) {
+            welcomeData.messages[index].media_url = val;
+        }
+        function updateMsgDelay(index, val) {
+            welcomeData.messages[index].delay = parseInt(val, 10) || 0;
+            saveWelcome();
+        }
+        function updateMsgButtonsLive(index, val) {
+            const buttons = val.split('\n').filter(l => l.trim()).map(line => {
+                const parts = line.split('|');
+                return parts.length >= 2 ? { text: parts[0].trim(), url: parts.slice(1).join('|').trim() } : null;
+            }).filter(Boolean);
+            welcomeData.messages[index].buttons = buttons;
+        }
 
-        async function saveWelcome() {
+        async function saveWelcome(reloadAfter = true) {
             try {
                 const res = await fetch(`${API_URL}/api/welcome`, {
                     method: 'POST',
@@ -178,24 +319,36 @@
                 });
                 if (res.ok) {
                     showToast();
-                    await fetchWelcome(); 
+                    if (reloadAfter) await fetchWelcome();
+                    return true;
                 } else {
                     tg.showAlert("Ошибка сохранения на сервере");
+                    return false;
                 }
-            } catch (e) { tg.showAlert("Ошибка сети"); }
+            } catch (e) {
+                tg.showAlert("Ошибка сети");
+                return false;
+            }
         }
-        
+
         async function testMessage(index) {
-            const msg = welcomeData.messages[index];
             const userId = tg.initDataUnsafe?.user?.id;
             if (!userId) return;
+            await saveWelcome(false);
+            const msg = welcomeData.messages[index];
             try {
-                await fetch(`${API_URL}/api/test`, {
+                const res = await fetch(`${API_URL}/api/test`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ user_id: userId, message: msg })
                 });
-            } catch (e) { tg.showAlert("Ошибка теста"); }
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    tg.showAlert("Ошибка теста: " + (err.message || res.status));
+                }
+            } catch (e) {
+                tg.showAlert("Ошибка теста");
+            }
         }
 
         document.addEventListener('DOMContentLoaded', () => { fetchWelcome(); });
