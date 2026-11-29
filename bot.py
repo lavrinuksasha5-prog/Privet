@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatAction
 from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.types import (
     Message,
@@ -14,9 +15,7 @@ from aiogram.types import (
     ChatMemberUpdated,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-    MenuButtonCommands,
+    ReplyKeyboardRemove,
     InputMediaPhoto,
     InputMediaVideo,
 )
@@ -40,7 +39,8 @@ data_dir.mkdir(parents=True, exist_ok=True)
 WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
 
-# Состояние ожидания ввода от админа: {"mode": "text"|"media"|"delay"|"buttons"|"fomo_text"|"fomo_delay", "idx": 0}
+# Состояние ожидания ввода от админа:
+# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"fomo_text"|"fomo_delay", "idx": 0}
 admin_state: dict | None = None
 
 # Буфер для сборки альбомов от админа
@@ -57,6 +57,13 @@ def load_welcome() -> dict:
     data.setdefault("enabled", False)
     data.setdefault("messages", [])
     data.setdefault("fomo", {"enabled": False, "delay": 0, "text": ""})
+    for m in data["messages"]:
+        m.setdefault("enabled", True)
+        m.setdefault("delay", 0)
+        m.setdefault("delete_after", 0)
+        m.setdefault("media_url", "")
+        m.setdefault("buttons", [])
+        m.setdefault("text", "")
     return data
 
 
@@ -75,15 +82,6 @@ def load_json(file: Path) -> dict:
 def save_json(file: Path, data: dict):
     with open(file, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def reply_main_menu() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="📋 Меню"), KeyboardButton(text="🔥 FOMO")],
-        ],
-        resize_keyboard=True,
-    )
 
 
 def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
@@ -110,19 +108,22 @@ def build_msg_menu_kb(data: dict, idx: int) -> InlineKeyboardMarkup:
     msg = data["messages"][idx]
     active_txt = "🟢 Активно" if msg.get("enabled", True) else "⚪ Выключено"
     delay_val = msg.get("delay", 0)
+    del_after = msg.get("delete_after", 0)
+    del_label = f"⏳ Авто-удаление: {del_after}с" if del_after > 0 else "⏳ Авто-удаление: ВЫКЛ"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=active_txt, callback_data=f"msg_toggle:{idx}")],
             [
                 InlineKeyboardButton(text="✏️ Текст", callback_data=f"msg_edit_text:{idx}"),
-                InlineKeyboardButton(text="🎬 Медиа / Альбом", callback_data=f"msg_edit_media:{idx}"),
+                InlineKeyboardButton(text="🎬 Медиа / Кружок / Альбом", callback_data=f"msg_edit_media:{idx}"),
             ],
             [
                 InlineKeyboardButton(text=f"⏱ Задержка: {delay_val}с", callback_data=f"msg_edit_delay:{idx}"),
                 InlineKeyboardButton(text="🔗 Кнопки", callback_data=f"msg_edit_btns:{idx}"),
             ],
+            [InlineKeyboardButton(text=del_label, callback_data=f"msg_edit_del_after:{idx}")],
             [InlineKeyboardButton(text="👁 Протестировать", callback_data=f"msg_test:{idx}")],
-            [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"msg_del:{idx}")],
+            [InlineKeyboardButton(text="🗑 Удалить сообщение", callback_data=f"msg_del:{idx}")],
             [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data="menu_back")],
         ]
     )
@@ -150,9 +151,12 @@ def format_msg_summary(msg: dict, idx: int) -> str:
     media = msg.get("media_url") or "<i>(без медиа)</i>"
     btns = msg.get("buttons") or []
     btns_str = ", ".join(f"[{b['text']}]" for b in btns) if btns else "<i>нет</i>"
+    del_after = msg.get("delete_after", 0)
+    del_str = f"{del_after} сек" if del_after > 0 else "выкл"
     return (
         f"<b>Сообщение #{idx + 1}</b>\n"
         f"<b>Задержка:</b> {msg.get('delay', 0)} сек\n"
+        f"<b>Авто-удаление:</b> {del_str}\n"
         f"<b>Кнопки:</b> {btns_str}\n"
         f"<b>Медиа:</b> <code>{media}</code>\n\n"
         f"<b>Текст:</b>\n{txt}"
@@ -160,6 +164,8 @@ def format_msg_summary(msg: dict, idx: int) -> str:
 
 
 def extract_file_id_and_type(msg: Message) -> tuple[str | None, str | None]:
+    if msg.video_note:
+        return msg.video_note.file_id, "video_note"
     if msg.video:
         return msg.video.file_id, "video"
     if msg.photo:
@@ -167,6 +173,25 @@ def extract_file_id_and_type(msg: Message) -> tuple[str | None, str | None]:
     if msg.animation:
         return msg.animation.file_id, "animation"
     return None, None
+
+
+def detect_media_type(ref: str) -> str:
+    if ref.startswith("DQAC"):
+        return "video_note"
+    if ref.startswith("AgAC"):
+        return "photo"
+    return "video"
+
+
+async def schedule_delete_messages(chat_id: int, message_ids: list[int], delete_after: int):
+    if delete_after <= 0 or not message_ids:
+        return
+    await asyncio.sleep(delete_after)
+    for mid in message_ids:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
 
 
 async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
@@ -196,7 +221,6 @@ async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
 
     joined_ids = ", ".join(file_ids)
 
-    # Если админ нажал «Медиа / Альбом» для конкретного сообщения — сразу записываем
     if admin_state and admin_state.get("mode") == "media":
         idx = admin_state["idx"]
         data = load_welcome()
@@ -244,6 +268,8 @@ async def send_msg(chat_id, msg_data, name, username):
         .replace("{username}", f"@{username}" if username else "")
     )
     media_str = (msg_data.get("media_url") or "").strip()
+    delete_after = int(msg_data.get("delete_after") or 0)
+    sent_ids: list[int] = []
 
     kb = None
     buttons = msg_data.get("buttons") or []
@@ -256,26 +282,30 @@ async def send_msg(chat_id, msg_data, name, username):
         if inline_buttons:
             kb = InlineKeyboardMarkup(inline_keyboard=inline_buttons)
 
+    # Только текст / кнопки без медиа
     if not media_str:
         if text:
-            await bot.send_message(
+            m = await bot.send_message(
                 chat_id,
                 text,
                 reply_markup=kb,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+            sent_ids.append(m.message_id)
         elif kb:
-            await bot.send_message(chat_id, "👇", reply_markup=kb)
+            m = await bot.send_message(chat_id, "👇", reply_markup=kb)
+            sent_ids.append(m.message_id)
+        if delete_after > 0 and sent_ids:
+            asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
     media_items = [m.strip() for m in media_str.split(",") if m.strip()]
-    resolved_items: list[tuple[str, str]] = []
+    resolved_items: list[tuple[str, str]] = []  # (file_id, "photo" | "video" | "video_note")
 
-    if media_items and media_items[0].startswith(("BAAC", "AgAC")):
+    if media_items and media_items[0].startswith(("BAAC", "AgAC", "DQAC")):
         for item in media_items:
-            mtype = "photo" if item.startswith("AgAC") else "video"
-            resolved_items.append((item, mtype))
+            resolved_items.append((item, detect_media_type(item)))
     elif media_items and all(item.startswith("https://t.me/") for item in media_items):
         for item in media_items:
             try:
@@ -290,7 +320,9 @@ async def send_msg(chat_id, msg_data, name, username):
                 temp_msg = await bot.copy_message(
                     chat_id=ADMIN_ID, from_chat_id=from_chat_id, message_id=msg_id
                 )
-                if temp_msg.video:
+                if temp_msg.video_note:
+                    resolved_items.append((temp_msg.video_note.file_id, "video_note"))
+                elif temp_msg.video:
                     resolved_items.append((temp_msg.video.file_id, "video"))
                 elif temp_msg.photo:
                     resolved_items.append((temp_msg.photo[-1].file_id, "photo"))
@@ -304,23 +336,53 @@ async def send_msg(chat_id, msg_data, name, username):
 
     if not resolved_items:
         if text:
-            await bot.send_message(
+            m = await bot.send_message(
                 chat_id,
                 text,
                 reply_markup=kb,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+            sent_ids.append(m.message_id)
+            if delete_after > 0:
+                asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
-    resolved_items = resolved_items[:10]
+    # Если единственный элемент — кружок (video_note)
+    if len(resolved_items) == 1 and resolved_items[0][1] == "video_note":
+        note_ref = resolved_items[0][0]
+        try:
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO_NOTE)
+            await asyncio.sleep(1.5)
+            vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
+            sent_ids.append(vn_msg.message_id)
+            if text or kb:
+                extra_msg = await bot.send_message(
+                    chat_id=chat_id,
+                    text=text or "👇",
+                    reply_markup=kb,
+                    parse_mode="HTML" if text else None,
+                    disable_web_page_preview=True,
+                )
+                sent_ids.append(extra_msg.message_id)
+        except Exception as e:
+            print(f"ОШИБКА ОТПРАВКИ КРУЖКА: {e}")
+        if delete_after > 0 and sent_ids:
+            asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
+        return
+
+    # Фильтруем только фото/видео для одиночного медиа или альбома
+    pv_items = [(ref, mtype) for ref, mtype in resolved_items if mtype in ("photo", "video")][:10]
+    if not pv_items:
+        return
+
     caption_fits = bool(text) and len(text) <= 1024
 
-    if len(resolved_items) == 1:
-        media_ref, mtype = resolved_items[0]
+    if len(pv_items) == 1:
+        media_ref, mtype = pv_items[0]
         try:
             if mtype == "photo":
-                await bot.send_photo(
+                m = await bot.send_photo(
                     chat_id=chat_id,
                     photo=media_ref,
                     caption=text if caption_fits else None,
@@ -328,27 +390,32 @@ async def send_msg(chat_id, msg_data, name, username):
                     parse_mode="HTML" if caption_fits else None,
                 )
             else:
-                await bot.send_video(
+                m = await bot.send_video(
                     chat_id=chat_id,
                     video=media_ref,
                     caption=text if caption_fits else None,
                     reply_markup=kb if caption_fits else None,
                     parse_mode="HTML" if caption_fits else None,
                 )
+            sent_ids.append(m.message_id)
+
             if not caption_fits and (text or kb):
-                await bot.send_message(
+                m2 = await bot.send_message(
                     chat_id=chat_id,
                     text=text or "👇",
                     reply_markup=kb,
                     parse_mode="HTML" if text else None,
                     disable_web_page_preview=True,
                 )
+                sent_ids.append(m2.message_id)
         except Exception as e:
             print(f"ОШИБКА ОТПРАВКИ ОДИНОЧНОГО МЕДИА: {e}")
+        if delete_after > 0 and sent_ids:
+            asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
     media_group = []
-    for idx, (media_ref, mtype) in enumerate(resolved_items):
+    for idx, (media_ref, mtype) in enumerate(pv_items):
         item_caption = text if (idx == 0 and caption_fits) else None
         item_parse_mode = "HTML" if item_caption else None
         if mtype == "photo":
@@ -361,19 +428,26 @@ async def send_msg(chat_id, msg_data, name, username):
             )
 
     try:
-        await bot.send_media_group(chat_id=chat_id, media=media_group)
+        album_msgs = await bot.send_media_group(chat_id=chat_id, media=media_group)
+        sent_ids.extend(m.message_id for m in album_msgs)
+
         if not caption_fits and text:
-            await bot.send_message(
+            m2 = await bot.send_message(
                 chat_id=chat_id,
                 text=text,
                 reply_markup=kb,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+            sent_ids.append(m2.message_id)
         elif kb:
-            await bot.send_message(chat_id=chat_id, text="👇", reply_markup=kb)
+            m2 = await bot.send_message(chat_id=chat_id, text="👇", reply_markup=kb)
+            sent_ids.append(m2.message_id)
     except Exception as e:
         print(f"ОШИБКА АЛЬБОМА: {e}")
+
+    if delete_after > 0 and sent_ids:
+        asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
 
 
 # --- КОМАНДЫ И КНОПКИ АДМИНА ---
@@ -385,30 +459,14 @@ async def cmd_start(message: Message):
         return
     data = load_welcome()
     await message.answer(
-        "⚙️ <b>Управление приветствием</b>\nВыбери действие кнопками ниже:",
+        "⚙️ <b>Управление приветствием</b>",
         parse_mode="HTML",
-        reply_markup=reply_main_menu(),
+        reply_markup=ReplyKeyboardRemove(),
     )
     await message.answer(
         "Список сообщений цепочки:",
         reply_markup=build_main_menu_kb(data),
     )
-
-
-@dp.message(F.text == "📋 Меню")
-async def btn_reply_menu(message: Message):
-    if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-    data = load_welcome()
-    await message.answer("Список сообщений цепочки:", reply_markup=build_main_menu_kb(data))
-
-
-@dp.message(F.text == "🔥 FOMO")
-async def btn_reply_fomo(message: Message):
-    if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-    data = load_welcome()
-    await message.answer("🔥 Настройки повторки (FOMO):", reply_markup=build_fomo_menu_kb(data))
 
 
 @dp.callback_query()
@@ -441,6 +499,7 @@ async def handle_callbacks(callback: CallbackQuery):
         data["messages"].append({
             "text": "Привет, {name}!",
             "delay": 0,
+            "delete_after": 0,
             "media_url": "",
             "buttons": [],
             "enabled": True,
@@ -491,7 +550,7 @@ async def handle_callbacks(callback: CallbackQuery):
         idx = int(cb_data.split(":")[1])
         admin_state = {"mode": "media", "idx": idx}
         await callback.message.answer(
-            f"🎬 Отправь <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
+            f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
             parse_mode="HTML",
         )
         await callback.answer()
@@ -502,6 +561,17 @@ async def handle_callbacks(callback: CallbackQuery):
         admin_state = {"mode": "delay", "idx": idx}
         await callback.message.answer(
             f"⏱ Введи задержку в секундах (число) для <b>Сообщению #{idx + 1}</b>:",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if cb_data.startswith("msg_edit_del_after:"):
+        idx = int(cb_data.split(":")[1])
+        admin_state = {"mode": "delete_after", "idx": idx}
+        await callback.message.answer(
+            f"⏳ Через сколько секунд удалить <b>Сообщению #{idx + 1}</b> после отправки?\n"
+            "Введи число секунд (например: <code>60</code>) или <code>0</code>, чтобы отключить авто-удаление.",
             parse_mode="HTML",
         )
         await callback.answer()
@@ -575,7 +645,7 @@ async def handle_callbacks(callback: CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.video | F.photo | F.animation)
+@dp.message(F.video_note | F.video | F.photo | F.animation)
 async def handle_admin_media(message: Message):
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
@@ -595,6 +665,9 @@ async def handle_admin_media(message: Message):
         return
 
     global admin_state
+    labels = {"video_note": "Кружок", "video": "Видео", "photo": "Фото", "animation": "Гифка"}
+    label = labels.get(mtype or "", "Медиа")
+
     if admin_state and admin_state.get("mode") == "media":
         idx = admin_state["idx"]
         data = load_welcome()
@@ -603,14 +676,14 @@ async def handle_admin_media(message: Message):
             save_welcome(data)
             admin_state = None
             await message.reply(
-                f"✅ Медиа привязано к <b>Сообщению #{idx + 1}</b>.",
+                f"✅ {label} привязан к <b>Сообщению #{idx + 1}</b>.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
             )
             return
 
     await message.reply(
-        f"✅ <b>{mtype} получено!</b>\n<code>{file_id}</code>",
+        f"✅ <b>{label} получено!</b>\n<code>{file_id}</code>",
         parse_mode="HTML",
     )
 
@@ -620,7 +693,7 @@ async def handle_admin_text_input(message: Message):
     global admin_state
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
-    if message.text in ("📋 Меню", "🔥 FOMO") or message.text.startswith("/"):
+    if message.text.startswith("/"):
         return
     if not admin_state:
         return
@@ -667,6 +740,25 @@ async def handle_admin_text_input(message: Message):
             admin_state = None
             await message.answer(
                 f"✅ Задержка <b>{sec} сек</b> сохранена.",
+                parse_mode="HTML",
+                reply_markup=build_msg_menu_kb(data, idx),
+            )
+        return
+
+    if mode == "delete_after":
+        idx = admin_state["idx"]
+        try:
+            sec = max(0, int(message.text.strip()))
+        except ValueError:
+            await message.answer("❌ Введи целое число секунд, например: <code>60</code> или <code>0</code>", parse_mode="HTML")
+            return
+        if 0 <= idx < len(data["messages"]):
+            data["messages"][idx]["delete_after"] = sec
+            save_welcome(data)
+            admin_state = None
+            info = f"<b>{sec} сек</b>" if sec > 0 else "<b>выключено</b>"
+            await message.answer(
+                f"✅ Авто-удаление: {info}.",
                 parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
             )
@@ -853,7 +945,6 @@ async def main():
     await site.start()
 
     await bot.delete_webhook(drop_pending_updates=True)
-    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await dp.start_polling(bot)
 
 
