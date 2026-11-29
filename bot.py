@@ -28,7 +28,6 @@ data_dir.mkdir(parents=True, exist_ok=True)
 WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
 
-# --- ФАЙЛЫ ---
 def load_json(file):
     if file.exists():
         with open(file, "r", encoding="utf-8") as f: return json.load(f)
@@ -37,7 +36,33 @@ def load_json(file):
 def save_json(file, data):
     with open(file, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
 
-# --- ОТПРАВКА СООБЩЕНИЙ (ПРИНУДИТЕЛЬНЫЙ АЛЬБОМ) ---
+# --- ОБРАБОТЧИК МЕДИА ОТ АДМИНА (ПОЛУЧЕНИЕ ID) ---
+@dp.message(F.video | F.photo | F.animation)
+async def handle_admin_media(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    file_id = None
+    media_type = "Видео"
+    
+    if message.video:
+        file_id = message.video.file_id
+    elif message.animation:
+        file_id = message.animation.file_id
+        media_type = "Гифка"
+    elif message.photo:
+        file_id = message.photo[-1].file_id
+        media_type = "Фото"
+
+    if file_id:
+        await message.reply(
+            f"✅ <b>{media_type} получено!</b>\n\n"
+            f"Скопируй этот код и вставь в админку в поле медиа:\n\n"
+            f"<code>{file_id}</code>",
+            parse_mode="HTML"
+        )
+
+# --- ОТПРАВКА СООБЩЕНИЙ ---
 async def send_msg(chat_id, msg_data, name, username):
     text = msg_data.get("text", "").replace("{name}", name).replace("{username}", f"@{username}" if username else "")
     media_str = msg_data.get("media_url", "").strip()
@@ -58,69 +83,59 @@ async def send_msg(chat_id, msg_data, name, username):
 
     media_items = [m.strip() for m in media_str.split(',') if m.strip()]
 
-    # --- ЛОГИКА ДЛЯ ССЫЛОК НА ПОСТЫ (СБОРКА В АЛЬБОМ) ---
-    if all(item.startswith("https://t.me/") for item in media_items):
+    # --- ЛОГИКА ДЛЯ FILE_ID (КОГДА ТЫ КИДАЕШЬ ВИДЕО БОТУ) ---
+    if not media_items[0].startswith("http"):
         media_group = []
-        
         for item in media_items:
-            try:
-                parts = item.split('/')
-                msg_id = int(parts[-1])
-                chat_from = "/".join(parts[:-1]).replace("https://t.me/c/", "-100").replace("https://t.me/", "@")
-                
-                # Временное копирование, чтобы достать file_id
-                temp_msg = await bot.copy_message(chat_id=ADMIN_ID, from_chat_id=chat_from, message_id=msg_id)
-                
-                file_id = None
-                if temp_msg.video:
-                    file_id = temp_msg.video.file_id
-                elif temp_msg.video_note:
-                    file_id = temp_msg.video_note.file_id
-                elif temp_msg.animation:
-                    file_id = temp_msg.animation.file_id
-                
-                # Жестко пихаем всё как видео в альбом
-                if file_id:
-                    media_group.append(InputMediaVideo(media=file_id))
-                
-                # Удаляем временный мусор у админа
-                await bot.delete_message(chat_id=ADMIN_ID, message_id=temp_msg.message_id)
-                await asyncio.sleep(0.3)
-
-            except Exception as e:
-                print(f"Ошибка извлечения {item}: {e}")
-
-        # Отправляем всё разом
+            # Пытаемся добавить как видео (так как ты кидаешь видео)
+            media_group.append(InputMediaVideo(media=item))
+        
         if media_group:
             media_group[0].caption = text
             media_group[0].parse_mode = "HTML"
-            
             try:
                 await bot.send_media_group(chat_id=chat_id, media=media_group)
                 if kb:
                     await bot.send_message(chat_id, "👇", reply_markup=kb)
             except Exception as e:
-                print(f"ОШИБКА АЛЬБОМА: {e}")
-                # Страховка: если Telegram запретил пихать кружок в альбом, шлем по одному
-                for i, m in enumerate(media_group):
+                print(f"Ошибка отправки альбома по ID: {e}")
+                # Если ошибка (например, один из ID - не видео), шлем по одному
+                for i, item in enumerate(media_items):
                     try:
-                        await bot.send_video(chat_id=chat_id, video=m.media, caption=m.caption if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
+                        await bot.send_video(chat_id, item, caption=text if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
                     except:
-                        await bot.send_video_note(chat_id=chat_id, video_note=m.media)
+                        await bot.send_photo(chat_id, item, caption=text if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
         return
 
-    # --- ПРОСТЫЕ ССЫЛКИ (ОДНА ШТУКА) ---
-    if len(media_items) == 1:
-        item = media_items[0]
-        try:
-            await bot.send_photo(chat_id=chat_id, photo=item, caption=text, reply_markup=kb, parse_mode="HTML")
-            return
-        except Exception:
+    # --- СТАРАЯ ЛОГИКА ДЛЯ ССЫЛОК (ОСТАВИМ НА ВСЯКИЙ) ---
+    if all(item.startswith("https://t.me/") for item in media_items):
+        media_group = []
+        for item in media_items:
             try:
-                await bot.send_video(chat_id=chat_id, video=item, caption=text, reply_markup=kb, parse_mode="HTML")
-                return
+                parts = item.split('/')
+                msg_id = int(parts[-1])
+                chat_from = "/".join(parts[:-1]).replace("https://t.me/c/", "-100").replace("https://t.me/", "@")
+                temp_msg = await bot.copy_message(chat_id=ADMIN_ID, from_chat_id=chat_from, message_id=msg_id)
+                
+                if temp_msg.video:
+                    media_group.append(InputMediaVideo(media=temp_msg.video.file_id))
+                elif temp_msg.photo:
+                    media_group.append(InputMediaPhoto(media=temp_msg.photo[-1].file_id))
+                
+                await bot.delete_message(chat_id=ADMIN_ID, message_id=temp_msg.message_id)
+                await asyncio.sleep(0.3)
             except Exception as e:
-                print(f"Ошибка отправки: {e}")
+                print(f"Ошибка извлечения {item}: {e}")
+
+        if media_group:
+            media_group[0].caption = text
+            media_group[0].parse_mode = "HTML"
+            try:
+                await bot.send_media_group(chat_id=chat_id, media=media_group)
+                if kb: await bot.send_message(chat_id, "👇", reply_markup=kb)
+            except Exception as e:
+                print(f"Ошибка отправки альбома: {e}")
+        return
 
 # --- ЛОГИКА ПРИВЕТСТВИЙ ---
 @dp.chat_join_request()
