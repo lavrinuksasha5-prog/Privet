@@ -1,7 +1,6 @@
 import asyncio
 import os
 import json
-import re
 from pathlib import Path
 from datetime import datetime
 from aiogram import Bot, Dispatcher, F
@@ -17,9 +16,9 @@ from aiohttp import web
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("WELCOME_BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080))
-SOURCE_CHANNEL_ID = -1004306238403  # Канал откуда берем заявки
-INVITE_LINK = "https://t.me/+x3Ng-8RSvzkyOTM6" # Ссылка для FOMO
-ADMIN_ID = 8720671692 # Твой ID
+SOURCE_CHANNEL_ID = -1004306238403
+INVITE_LINK = "https://t.me/+x3Ng-8RSvzkyOTM6"
+ADMIN_ID = 8720671692
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -38,7 +37,7 @@ def load_json(file):
 def save_json(file, data):
     with open(file, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
 
-# --- ОТПРАВКА СООБЩЕНИЙ (СБОРКА АЛЬБОМА) ---
+# --- ОТПРАВКА СООБЩЕНИЙ (ПРИНУДИТЕЛЬНЫЙ АЛЬБОМ) ---
 async def send_msg(chat_id, msg_data, name, username):
     text = msg_data.get("text", "").replace("{name}", name).replace("{username}", f"@{username}" if username else "")
     media_str = msg_data.get("media_url", "").strip()
@@ -69,25 +68,29 @@ async def send_msg(chat_id, msg_data, name, username):
                 msg_id = int(parts[-1])
                 chat_from = "/".join(parts[:-1]).replace("https://t.me/c/", "-100").replace("https://t.me/", "@")
                 
-                # 1. Временно копируем пост в чат к админу, чтобы достать file_id
+                # Временное копирование, чтобы достать file_id
                 temp_msg = await bot.copy_message(chat_id=ADMIN_ID, from_chat_id=chat_from, message_id=msg_id)
                 
-                # 2. Вытаскиваем ID видео или фото
+                file_id = None
                 if temp_msg.video:
-                    media_group.append(InputMediaVideo(media=temp_msg.video.file_id))
+                    file_id = temp_msg.video.file_id
+                elif temp_msg.video_note:
+                    file_id = temp_msg.video_note.file_id
                 elif temp_msg.animation:
-                    media_group.append(InputMediaVideo(media=temp_msg.animation.file_id))
-                elif temp_msg.photo:
-                    media_group.append(InputMediaPhoto(media=temp_msg.photo[-1].file_id))
+                    file_id = temp_msg.animation.file_id
                 
-                # 3. Удаляем временное сообщение у админа
+                # Жестко пихаем всё как видео в альбом
+                if file_id:
+                    media_group.append(InputMediaVideo(media=file_id))
+                
+                # Удаляем временный мусор у админа
                 await bot.delete_message(chat_id=ADMIN_ID, message_id=temp_msg.message_id)
                 await asyncio.sleep(0.3)
 
             except Exception as e:
-                print(f"Ошибка извлечения медиа {item}: {e}")
+                print(f"Ошибка извлечения {item}: {e}")
 
-        # Если собрали альбом - отправляем
+        # Отправляем всё разом
         if media_group:
             media_group[0].caption = text
             media_group[0].parse_mode = "HTML"
@@ -97,10 +100,16 @@ async def send_msg(chat_id, msg_data, name, username):
                 if kb:
                     await bot.send_message(chat_id, "👇", reply_markup=kb)
             except Exception as e:
-                print(f"Ошибка отправки альбома: {e}")
+                print(f"ОШИБКА АЛЬБОМА: {e}")
+                # Страховка: если Telegram запретил пихать кружок в альбом, шлем по одному
+                for i, m in enumerate(media_group):
+                    try:
+                        await bot.send_video(chat_id=chat_id, video=m.media, caption=m.caption if i==0 else None, reply_markup=kb if i==0 else None, parse_mode="HTML")
+                    except:
+                        await bot.send_video_note(chat_id=chat_id, video_note=m.media)
         return
 
-    # --- СТАРАЯ ЛОГИКА (ЕСЛИ ЭТО ПРОСТО КАРТИНКИ/ВИДЕО) ---
+    # --- ПРОСТЫЕ ССЫЛКИ (ОДНА ШТУКА) ---
     if len(media_items) == 1:
         item = media_items[0]
         try:
