@@ -358,7 +358,7 @@ async def send_msg(chat_id, msg_data, name, username):
     if len(resolved_items) == 1 and resolved_items[0][1] == "video_note":
         note_ref = resolved_items[0][0]
         try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO_NOTE)
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VIDEO_NOTE)
             await asyncio.sleep(1.5)
             vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
             sent_ids.append(vn_msg.message_id)
@@ -396,6 +396,8 @@ async def send_msg(chat_id, msg_data, name, username):
                     parse_mode="HTML" if caption_fits else None,
                 )
             else:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                await asyncio.sleep(0.5)
                 m = await bot.send_video(
                     chat_id=chat_id,
                     video=media_ref,
@@ -951,7 +953,7 @@ async def handle_save_welcome(request):
         )
     try:
         data = await request.json()
-        save_welcome(data)
+        save_json(WELCOME_FILE, data)
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
         return web.json_response(
