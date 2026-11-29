@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.types import (
     Message,
@@ -51,40 +52,109 @@ admin_albums_buffer: dict[str, list[Message]] = defaultdict(list)
 admin_albums_tasks: dict[str, asyncio.Task] = {}
 
 
+def log(msg: str):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
 def load_welcome() -> dict:
+    data: dict = {}
     if WELCOME_FILE.exists():
-        with open(WELCOME_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    else:
-        data = {}
+        try:
+            with open(WELCOME_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception as e:
+            log(f"Ошибка чтения welcome.json: {e}")
+
     data.setdefault("enabled", False)
-    data.setdefault("messages", [])
-    data.setdefault("fomo", {"enabled": False, "delay": 0, "text": ""})
+    if not isinstance(data.get("messages"), list):
+        data["messages"] = []
+    if not isinstance(data.get("fomo"), dict):
+        data["fomo"] = {"enabled": False, "delay": 0, "text": ""}
+    data["fomo"].setdefault("enabled", False)
+    data["fomo"].setdefault("delay", 0)
+    data["fomo"].setdefault("text", "")
+
     for m in data["messages"]:
-        m.setdefault("enabled", True)
-        m.setdefault("delay", 0)
-        m.setdefault("delete_after", 0)
-        m.setdefault("media_url", "")
-        m.setdefault("buttons", [])
-        m.setdefault("text", "")
+        if isinstance(m, dict):
+            m.setdefault("enabled", True)
+            m.setdefault("delay", 0)
+            m.setdefault("delete_after", 0)
+            m.setdefault("media_url", "")
+            m.setdefault("buttons", [])
+            m.setdefault("text", "")
     return data
 
 
 def save_welcome(data: dict):
-    with open(WELCOME_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        with open(WELCOME_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"Ошибка сохранения welcome.json: {e}")
 
 
 def load_json(file: Path) -> dict:
     if file.exists():
-        with open(file, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    return loaded
+        except Exception as e:
+            log(f"Ошибка чтения {file.name}: {e}")
     return {}
 
 
 def save_json(file: Path, data: dict):
-    with open(file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        with open(file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"Ошибка сохранения {file.name}: {e}")
+
+
+async def safe_answer_cb(callback: CallbackQuery, text: str | None = None, show_alert: bool = False):
+    try:
+        await callback.answer(text=text, show_alert=show_alert)
+    except Exception:
+        pass
+
+
+async def safe_send_action(chat_id: int, action: ChatAction):
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=action)
+    except Exception:
+        pass
+
+
+async def safe_send_text(
+    chat_id: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = "HTML",
+) -> Message | None:
+    try:
+        return await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode,
+            link_preview_options=NO_PREVIEW,
+        )
+    except TelegramBadRequest as e:
+        if parse_mode:
+            log(f"HTML fallback для user={chat_id}: {e}")
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode=None,
+                link_preview_options=NO_PREVIEW,
+            )
+        raise
 
 
 def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
@@ -155,7 +225,7 @@ def format_msg_summary(msg: dict, idx: int) -> str:
     btns = msg.get("buttons") or []
     btns_str = ", ".join(f"[{b['text']}]" for b in btns) if btns else "<i>нет</i>"
     del_after = msg.get("delete_after", 0)
-    del_str = f"{del_after} сек" if del_after > 0 else "выкл"
+    del_str = f"{del_after} сек" if del_after > 0 else "выкл (история сохраняется)"
     return (
         f"<b>Сообщение #{idx + 1}</b>\n"
         f"<b>Задержка:</b> {msg.get('delay', 0)} сек\n"
@@ -193,8 +263,8 @@ async def schedule_delete_messages(chat_id: int, message_ids: list[int], delete_
     for mid in message_ids:
         try:
             await bot.delete_message(chat_id=chat_id, message_id=mid)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"Авто-удаление пропущено msg_id={mid} user={chat_id}: {e}")
 
 
 async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
@@ -219,95 +289,101 @@ async def apply_album_to_msg_or_reply(chat_id: int, messages: list[Message]):
             items_info.append(f"#{i} ({mtype}): <code>{fid}</code>")
 
     if not file_ids:
-        await bot.send_message(chat_id, "❌ В альбоме нет фото или видео.", link_preview_options=NO_PREVIEW)
+        await safe_send_text(chat_id, "❌ В альбоме нет фото или видео.", parse_mode=None)
         return
 
     joined_ids = ", ".join(file_ids)
 
     if admin_state and admin_state.get("mode") == "media":
-        idx = admin_state["idx"]
+        idx = admin_state.get("idx", -1)
         data = load_welcome()
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["media_url"] = joined_ids
             if caption_html and not data["messages"][idx].get("text"):
                 data["messages"][idx]["text"] = caption_html
             save_welcome(data)
             admin_state = None
-            await bot.send_message(
+            await safe_send_text(
                 chat_id,
                 f"✅ Альбом ({len(file_ids)} шт.) привязан к <b>Сообщению #{idx + 1}</b>!",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
             return
 
-    await bot.send_message(
+    await safe_send_text(
         chat_id,
         f"✅ <b>Альбом собран ({len(file_ids)} шт.):</b>\n"
         f"<code>{joined_ids}</code>\n\n" + "\n".join(items_info),
         parse_mode="HTML",
-        link_preview_options=NO_PREVIEW,
     )
     if caption_html:
-        await bot.send_message(
+        await safe_send_text(
             chat_id,
             f"<b>Текст из альбома (HTML):</b>\n<code>{caption_html}</code>",
             parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
         )
 
 
 async def flush_admin_album(media_group_id: str, chat_id: int):
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(0.1)
     messages = admin_albums_buffer.pop(media_group_id, [])
     admin_albums_tasks.pop(media_group_id, None)
     if messages:
         await apply_album_to_msg_or_reply(chat_id, messages)
 
 
+def build_buttons_kb(buttons: list[dict] | None) -> InlineKeyboardMarkup | None:
+    if not isinstance(buttons, list) or not buttons:
+        return None
+    inline_buttons = []
+    for btn in buttons:
+        if not isinstance(btn, dict):
+            continue
+        b_text = (btn.get("text") or "").strip()
+        b_url = (btn.get("url") or "").strip()
+        if b_text and b_url.startswith(("http://", "https://", "tg://")):
+            inline_buttons.append([InlineKeyboardButton(text=b_text, url=b_url)])
+        elif b_text and b_url:
+            log(f"Пропущена кнопка с некорректным URL: text={b_text!r}, url={b_url!r}")
+    return InlineKeyboardMarkup(inline_keyboard=inline_buttons) if inline_buttons else None
+
+
 # --- ОТПРАВКА СООБЩЕНИЙ ---
-async def send_msg(chat_id, msg_data, name, username):
+async def send_msg(chat_id: int, msg_data: dict, name: str, username: str):
+    if not isinstance(msg_data, dict):
+        return
+
     text = (
         (msg_data.get("text") or "")
         .replace("{name}", name or "")
         .replace("{username}", f"@{username}" if username else "")
     )
     media_str = (msg_data.get("media_url") or "").strip()
-    delete_after = int(msg_data.get("delete_after") or 0)
-    sent_ids: list[int] = []
+    try:
+        delete_after = max(0, int(msg_data.get("delete_after") or 0))
+    except (ValueError, TypeError):
+        delete_after = 0
 
-    kb = None
-    buttons = msg_data.get("buttons") or []
-    if buttons:
-        inline_buttons = [
-            [InlineKeyboardButton(text=btn["text"], url=btn["url"])]
-            for btn in buttons
-            if btn.get("text") and btn.get("url")
-        ]
-        if inline_buttons:
-            kb = InlineKeyboardMarkup(inline_keyboard=inline_buttons)
+    sent_ids: list[int] = []
+    kb = build_buttons_kb(msg_data.get("buttons"))
 
     # Только текст / кнопки без медиа
     if not media_str:
         if text:
-            m = await bot.send_message(
-                chat_id,
-                text,
-                reply_markup=kb,
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-            sent_ids.append(m.message_id)
+            m = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
+            if m:
+                sent_ids.append(m.message_id)
         elif kb:
-            m = await bot.send_message(chat_id, "👇", reply_markup=kb, link_preview_options=NO_PREVIEW)
-            sent_ids.append(m.message_id)
+            m = await safe_send_text(chat_id, "👇", reply_markup=kb, parse_mode=None)
+            if m:
+                sent_ids.append(m.message_id)
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
     media_items = [m.strip() for m in media_str.split(",") if m.strip()]
-    resolved_items: list[tuple[str, str]] = []  # (file_id, "photo" | "video" | "video_note")
+    resolved_items: list[tuple[str, str]] = []
 
     if media_items and media_items[0].startswith(("BAAC", "AgAC", "DQAC")):
         for item in media_items:
@@ -336,43 +412,33 @@ async def send_msg(chat_id, msg_data, name, username):
                     await bot.delete_message(chat_id=ADMIN_ID, message_id=temp_msg.message_id)
                 except Exception:
                     pass
-                await asyncio.sleep(0.25)
             except Exception as e:
-                print(f"Ошибка извлечения {item}: {e}")
+                log(f"Ошибка извлечения {item}: {e}")
 
     if not resolved_items:
         if text:
-            m = await bot.send_message(
-                chat_id,
-                text,
-                reply_markup=kb,
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-            sent_ids.append(m.message_id)
-            if delete_after > 0:
-                asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
+            m = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
+            if m:
+                sent_ids.append(m.message_id)
+                if delete_after > 0:
+                    asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
     # Если единственный элемент — кружок (video_note)
     if len(resolved_items) == 1 and resolved_items[0][1] == "video_note":
         note_ref = resolved_items[0][0]
-        try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VIDEO_NOTE)
-            await asyncio.sleep(1.5)
-            vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
-            sent_ids.append(vn_msg.message_id)
-            if text or kb:
-                extra_msg = await bot.send_message(
-                    chat_id=chat_id,
-                    text=text or "👇",
-                    reply_markup=kb,
-                    parse_mode="HTML" if text else None,
-                    link_preview_options=NO_PREVIEW,
-                )
+        await safe_send_action(chat_id, ChatAction.RECORD_VIDEO_NOTE)
+        vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
+        sent_ids.append(vn_msg.message_id)
+        if text or kb:
+            extra_msg = await safe_send_text(
+                chat_id,
+                text or "👇",
+                reply_markup=kb,
+                parse_mode="HTML" if text else None,
+            )
+            if extra_msg:
                 sent_ids.append(extra_msg.message_id)
-        except Exception as e:
-            print(f"ОШИБКА ОТПРАВКИ КРУЖКА: {e}")
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
@@ -386,38 +452,34 @@ async def send_msg(chat_id, msg_data, name, username):
 
     if len(pv_items) == 1:
         media_ref, mtype = pv_items[0]
-        try:
-            if mtype == "photo":
-                m = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=media_ref,
-                    caption=text if caption_fits else None,
-                    reply_markup=kb if caption_fits else None,
-                    parse_mode="HTML" if caption_fits else None,
-                )
-            else:
-                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-                await asyncio.sleep(0.5)
-                m = await bot.send_video(
-                    chat_id=chat_id,
-                    video=media_ref,
-                    caption=text if caption_fits else None,
-                    reply_markup=kb if caption_fits else None,
-                    parse_mode="HTML" if caption_fits else None,
-                )
-            sent_ids.append(m.message_id)
+        if mtype == "photo":
+            m = await bot.send_photo(
+                chat_id=chat_id,
+                photo=media_ref,
+                caption=text if caption_fits else None,
+                reply_markup=kb if caption_fits else None,
+                parse_mode="HTML" if caption_fits else None,
+            )
+        else:
+            await safe_send_action(chat_id, ChatAction.UPLOAD_VIDEO)
+            m = await bot.send_video(
+                chat_id=chat_id,
+                video=media_ref,
+                caption=text if caption_fits else None,
+                reply_markup=kb if caption_fits else None,
+                parse_mode="HTML" if caption_fits else None,
+            )
+        sent_ids.append(m.message_id)
 
-            if not caption_fits and (text or kb):
-                m2 = await bot.send_message(
-                    chat_id=chat_id,
-                    text=text or "👇",
-                    reply_markup=kb,
-                    parse_mode="HTML" if text else None,
-                    link_preview_options=NO_PREVIEW,
-                )
+        if not caption_fits and (text or kb):
+            m2 = await safe_send_text(
+                chat_id,
+                text or "👇",
+                reply_markup=kb,
+                parse_mode="HTML" if text else None,
+            )
+            if m2:
                 sent_ids.append(m2.message_id)
-        except Exception as e:
-            print(f"ОШИБКА ОТПРАВКИ ОДИНОЧНОГО МЕДИА: {e}")
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
@@ -435,24 +497,17 @@ async def send_msg(chat_id, msg_data, name, username):
                 InputMediaVideo(media=media_ref, caption=item_caption, parse_mode=item_parse_mode)
             )
 
-    try:
-        album_msgs = await bot.send_media_group(chat_id=chat_id, media=media_group)
-        sent_ids.extend(m.message_id for m in album_msgs)
+    album_msgs = await bot.send_media_group(chat_id=chat_id, media=media_group)
+    sent_ids.extend(m.message_id for m in album_msgs)
 
-        if not caption_fits and text:
-            m2 = await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_markup=kb,
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
+    if not caption_fits and text:
+        m2 = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
+        if m2:
             sent_ids.append(m2.message_id)
-        elif kb:
-            m2 = await bot.send_message(chat_id=chat_id, text="👇", reply_markup=kb, link_preview_options=NO_PREVIEW)
+    elif kb:
+        m2 = await safe_send_text(chat_id, "👇", reply_markup=kb, parse_mode=None)
+        if m2:
             sent_ids.append(m2.message_id)
-    except Exception as e:
-        print(f"ОШИБКА АЛЬБОМА: {e}")
 
     if delete_after > 0 and sent_ids:
         asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
@@ -463,19 +518,24 @@ async def send_msg(chat_id, msg_data, name, username):
 @dp.message(Command("menu"))
 async def cmd_start(message: Message):
     if not message.from_user or message.from_user.id != ADMIN_ID:
-        await message.answer("Привет! Твоя заявка скоро будет рассмотрена.", link_preview_options=NO_PREVIEW)
+        await safe_send_text(message.chat.id, "Привет! Твоя заявка скоро будет рассмотрена.", parse_mode=None)
         return
     data = load_welcome()
-    await message.answer(
-        "⚙️ <b>Управление приветствием</b>",
-        parse_mode="HTML",
-        reply_markup=ReplyKeyboardRemove(),
-        link_preview_options=NO_PREVIEW,
-    )
-    await message.answer(
+    try:
+        await bot.send_message(
+            chat_id=message.chat.id,
+            text="⚙️ <b>Управление приветствием</b>",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception:
+        pass
+    await safe_send_text(
+        message.chat.id,
         "Список сообщений цепочки:",
         reply_markup=build_main_menu_kb(data),
-        link_preview_options=NO_PREVIEW,
+        parse_mode=None,
     )
 
 
@@ -483,199 +543,207 @@ async def cmd_start(message: Message):
 async def handle_callbacks(callback: CallbackQuery):
     global admin_state
     if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer_cb(callback, "Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await safe_answer_cb(callback)
         return
 
     cb_data = callback.data or ""
     data = load_welcome()
 
-    if cb_data == "menu_back":
-        admin_state = None
-        await callback.message.edit_text(
-            "Список сообщений цепочки:",
-            reply_markup=build_main_menu_kb(data),
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data == "toggle_main":
-        data["enabled"] = not data.get("enabled", False)
-        save_welcome(data)
-        await callback.message.edit_reply_markup(reply_markup=build_main_menu_kb(data))
-        await callback.answer("Обновлено")
-        return
-
-    if cb_data == "msg_add":
-        data["messages"].append({
-            "text": "Привет, {name}!",
-            "delay": 0,
-            "delete_after": 0,
-            "media_url": "",
-            "buttons": [],
-            "enabled": True,
-        })
-        save_welcome(data)
-        new_idx = len(data["messages"]) - 1
-        await callback.message.edit_text(
-            format_msg_summary(data["messages"][new_idx], new_idx),
-            parse_mode="HTML",
-            reply_markup=build_msg_menu_kb(data, new_idx),
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer("Добавлено")
-        return
-
-    if cb_data.startswith("msg_open:"):
-        idx = int(cb_data.split(":")[1])
-        if 0 <= idx < len(data["messages"]):
+    try:
+        if cb_data == "menu_back":
+            admin_state = None
             await callback.message.edit_text(
-                format_msg_summary(data["messages"][idx], idx),
-                parse_mode="HTML",
-                reply_markup=build_msg_menu_kb(data, idx),
+                "Список сообщений цепочки:",
+                reply_markup=build_main_menu_kb(data),
                 link_preview_options=NO_PREVIEW,
             )
-        await callback.answer()
-        return
+            await safe_answer_cb(callback)
+            return
 
-    if cb_data.startswith("msg_toggle:"):
-        idx = int(cb_data.split(":")[1])
-        if 0 <= idx < len(data["messages"]):
-            cur = data["messages"][idx].get("enabled", True)
-            data["messages"][idx]["enabled"] = not cur
+        if cb_data == "toggle_main":
+            data["enabled"] = not data.get("enabled", False)
             save_welcome(data)
-            await callback.message.edit_reply_markup(reply_markup=build_msg_menu_kb(data, idx))
-        await callback.answer("Статус изменён")
-        return
+            await callback.message.edit_reply_markup(reply_markup=build_main_menu_kb(data))
+            await safe_answer_cb(callback, "Обновлено")
+            return
 
-    if cb_data.startswith("msg_edit_text:"):
-        idx = int(cb_data.split(":")[1])
-        admin_state = {"mode": "text", "idx": idx}
-        await callback.message.answer(
-            f"✏️ Отправь новый текст для <b>Сообщению #{idx + 1}</b>.\n"
-            "Можно прислать отформатированное сообщение или HTML (<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>). Переменные: <code>{name}</code>, <code>{username}</code>.",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data.startswith("msg_edit_media:"):
-        idx = int(cb_data.split(":")[1])
-        admin_state = {"mode": "media", "idx": idx}
-        await callback.message.answer(
-            f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data.startswith("msg_edit_delay:"):
-        idx = int(cb_data.split(":")[1])
-        admin_state = {"mode": "delay", "idx": idx}
-        await callback.message.answer(
-            f"⏱ Введи задержку в секундах (число) для <b>Сообщению #{idx + 1}</b>:",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data.startswith("msg_edit_del_after:"):
-        idx = int(cb_data.split(":")[1])
-        admin_state = {"mode": "delete_after", "idx": idx}
-        await callback.message.answer(
-            f"⏳ Через сколько секунд удалить <b>Сообщению #{idx + 1}</b> после отправки?\n"
-            "Введи число секунд (например: <code>60</code>) или <code>0</code>, чтобы отключить авто-удаление.",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data.startswith("msg_edit_btns:"):
-        idx = int(cb_data.split(":")[1])
-        admin_state = {"mode": "buttons", "idx": idx}
-        await callback.message.answer(
-            "🔗 Введи кнопки, каждая с новой строки в формате:\n<code>Текст кнопки | https://ссылка</code>\n\nЧтобы очистить кнопки — отправь <code>-</code>.",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
-
-    if cb_data.startswith("msg_test:"):
-        idx = int(cb_data.split(":")[1])
-        if 0 <= idx < len(data["messages"]):
-            await send_msg(ADMIN_ID, data["messages"][idx], "Тест", "test")
-        await callback.answer("Тест отправлен")
-        return
-
-    if cb_data.startswith("msg_del:"):
-        idx = int(cb_data.split(":")[1])
-        if 0 <= idx < len(data["messages"]):
-            data["messages"].pop(idx)
+        if cb_data == "msg_add":
+            data["messages"].append({
+                "text": "Привет, {name}!",
+                "delay": 0,
+                "delete_after": 0,
+                "media_url": "",
+                "buttons": [],
+                "enabled": True,
+            })
             save_welcome(data)
-        await callback.message.edit_text(
-            "Список сообщений цепочки:",
-            reply_markup=build_main_menu_kb(data),
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer("Удалено")
-        return
+            new_idx = len(data["messages"]) - 1
+            await callback.message.edit_text(
+                format_msg_summary(data["messages"][new_idx], new_idx),
+                parse_mode="HTML",
+                reply_markup=build_msg_menu_kb(data, new_idx),
+                link_preview_options=NO_PREVIEW,
+            )
+            await safe_answer_cb(callback, "Добавлено")
+            return
 
-    # --- FOMO CALLBACKS ---
-    if cb_data == "fomo_open":
-        await callback.message.edit_text(
-            "🔥 <b>Настройки повторки (FOMO)</b>",
-            parse_mode="HTML",
-            reply_markup=build_fomo_menu_kb(data),
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
+        if cb_data.startswith("msg_open:"):
+            idx = int(cb_data.split(":")[1])
+            if 0 <= idx < len(data["messages"]):
+                await callback.message.edit_text(
+                    format_msg_summary(data["messages"][idx], idx),
+                    parse_mode="HTML",
+                    reply_markup=build_msg_menu_kb(data, idx),
+                    link_preview_options=NO_PREVIEW,
+                )
+            await safe_answer_cb(callback)
+            return
 
-    if cb_data == "fomo_toggle":
-        data["fomo"]["enabled"] = not data["fomo"].get("enabled", False)
-        save_welcome(data)
-        await callback.message.edit_reply_markup(reply_markup=build_fomo_menu_kb(data))
-        await callback.answer("Обновлено")
-        return
+        if cb_data.startswith("msg_toggle:"):
+            idx = int(cb_data.split(":")[1])
+            if 0 <= idx < len(data["messages"]):
+                cur = data["messages"][idx].get("enabled", True)
+                data["messages"][idx]["enabled"] = not cur
+                save_welcome(data)
+                await callback.message.edit_reply_markup(reply_markup=build_msg_menu_kb(data, idx))
+            await safe_answer_cb(callback, "Статус изменён")
+            return
 
-    if cb_data == "fomo_edit_text":
-        admin_state = {"mode": "fomo_text"}
-        await callback.message.answer(
-            "✏️ Отправь новый текст для FOMO (поддерживается HTML и <code>{name}</code>):",
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
+        if cb_data.startswith("msg_edit_text:"):
+            idx = int(cb_data.split(":")[1])
+            admin_state = {"mode": "text", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"✏️ Отправь новый текст для <b>Сообщению #{idx + 1}</b>.\n"
+                "Можно прислать отформатированное сообщение или HTML (<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>). Переменные: <code>{name}</code>, <code>{username}</code>.",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
 
-    if cb_data == "fomo_edit_delay":
-        admin_state = {"mode": "fomo_delay"}
-        await callback.message.answer(
-            "⏱ Введи задержку FOMO в минутах (число):",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer()
-        return
+        if cb_data.startswith("msg_edit_media:"):
+            idx = int(cb_data.split(":")[1])
+            admin_state = {"mode": "media", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
 
-    if cb_data == "fomo_test":
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔥 Занять место", url=INVITE_LINK)]])
-        txt = (data["fomo"].get("text") or "Последний шанс!").replace("{name}", "Тест")
-        await bot.send_message(
-            ADMIN_ID,
-            txt,
-            reply_markup=kb,
-            parse_mode="HTML",
-            link_preview_options=NO_PREVIEW,
-        )
-        await callback.answer("Тест FOMO отправлен")
-        return
+        if cb_data.startswith("msg_edit_delay:"):
+            idx = int(cb_data.split(":")[1])
+            admin_state = {"mode": "delay", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"⏱ Введи задержку в секундах (число) для <b>Сообщению #{idx + 1}</b>:",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
 
-    await callback.answer()
+        if cb_data.startswith("msg_edit_del_after:"):
+            idx = int(cb_data.split(":")[1])
+            admin_state = {"mode": "delete_after", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"⏳ Через сколько секунд удалить <b>Сообщению #{idx + 1}</b> после отправки?\n"
+                "Введи число секунд (например: <code>60</code>) или <code>0</code>, чтобы история не удалялась.",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data.startswith("msg_edit_btns:"):
+            idx = int(cb_data.split(":")[1])
+            admin_state = {"mode": "buttons", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                "🔗 Введи кнопки, каждая с новой строки в формате:\n<code>Текст кнопки | https://ссылка</code>\n\nЧтобы очистить кнопки — отправь <code>-</code>.",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data.startswith("msg_test:"):
+            idx = int(cb_data.split(":")[1])
+            if 0 <= idx < len(data["messages"]):
+                try:
+                    await send_msg(ADMIN_ID, data["messages"][idx], "Тест", "test")
+                    await safe_answer_cb(callback, "Тест отправлен")
+                except Exception as e:
+                    log(f"Ошибка теста шага #{idx + 1}: {e}")
+                    await safe_answer_cb(callback, f"Ошибка: {e}", show_alert=True)
+                return
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data.startswith("msg_del:"):
+            idx = int(cb_data.split(":")[1])
+            if 0 <= idx < len(data["messages"]):
+                data["messages"].pop(idx)
+                save_welcome(data)
+            await callback.message.edit_text(
+                "Список сообщений цепочки:",
+                reply_markup=build_main_menu_kb(data),
+                link_preview_options=NO_PREVIEW,
+            )
+            await safe_answer_cb(callback, "Удалено")
+            return
+
+        # --- FOMO CALLBACKS ---
+        if cb_data == "fomo_open":
+            await callback.message.edit_text(
+                "🔥 <b>Настройки повторки (FOMO)</b>",
+                parse_mode="HTML",
+                reply_markup=build_fomo_menu_kb(data),
+                link_preview_options=NO_PREVIEW,
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data == "fomo_toggle":
+            data["fomo"]["enabled"] = not data["fomo"].get("enabled", False)
+            save_welcome(data)
+            await callback.message.edit_reply_markup(reply_markup=build_fomo_menu_kb(data))
+            await safe_answer_cb(callback, "Обновлено")
+            return
+
+        if cb_data == "fomo_edit_text":
+            admin_state = {"mode": "fomo_text"}
+            await safe_send_text(
+                callback.message.chat.id,
+                "✏️ Отправь новый текст для FOMO (поддерживается HTML и <code>{name}</code>):",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data == "fomo_edit_delay":
+            admin_state = {"mode": "fomo_delay"}
+            await safe_send_text(
+                callback.message.chat.id,
+                "⏱ Введи задержку FOMO в минутах (число):",
+                parse_mode=None,
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data == "fomo_test":
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔥 Занять место", url=INVITE_LINK)]])
+            txt = (data["fomo"].get("text") or "Последний шанс!").replace("{name}", "Тест")
+            await safe_send_text(ADMIN_ID, txt, reply_markup=kb, parse_mode="HTML")
+            await safe_answer_cb(callback, "Тест FOMO отправлен")
+            return
+
+        await safe_answer_cb(callback)
+    except Exception as e:
+        log(f"Ошибка обработки callback {cb_data!r}: {e}")
+        await safe_answer_cb(callback)
 
 
 @dp.message(F.video_note | F.video | F.photo | F.animation)
@@ -702,24 +770,24 @@ async def handle_admin_media(message: Message):
     label = labels.get(mtype or "", "Медиа")
 
     if admin_state and admin_state.get("mode") == "media":
-        idx = admin_state["idx"]
+        idx = admin_state.get("idx", -1)
         data = load_welcome()
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["media_url"] = file_id
             save_welcome(data)
             admin_state = None
-            await message.reply(
+            await safe_send_text(
+                message.chat.id,
                 f"✅ {label} привязан к <b>Сообщению #{idx + 1}</b>.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
             return
 
-    await message.reply(
+    await safe_send_text(
+        message.chat.id,
         f"✅ <b>{label} получено!</b>\n<code>{file_id}</code>",
         parse_mode="HTML",
-        link_preview_options=NO_PREVIEW,
     )
 
 
@@ -728,91 +796,79 @@ async def handle_admin_text_input(message: Message):
     global admin_state
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
-    if message.text.startswith("/"):
+    if not message.text or message.text.startswith("/"):
         return
     if not admin_state:
         return
 
     mode = admin_state.get("mode")
     data = load_welcome()
+    idx = admin_state.get("idx", -1)
 
     if mode == "text":
-        idx = admin_state["idx"]
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["text"] = message.html_text or message.text
             save_welcome(data)
             admin_state = None
-            await message.answer(
+            await safe_send_text(
+                message.chat.id,
                 f"✅ Текст для <b>Сообщению #{idx + 1}</b> сохранён.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
         return
 
     if mode == "media":
-        idx = admin_state["idx"]
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["media_url"] = message.text.strip()
             save_welcome(data)
             admin_state = None
-            await message.answer(
+            await safe_send_text(
+                message.chat.id,
                 f"✅ Медиа для <b>Сообщению #{idx + 1}</b> сохранено.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
         return
 
     if mode == "delay":
-        idx = admin_state["idx"]
         try:
             sec = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer(
-                "❌ Введи целое число секунд, например: <code>15</code>",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
+            await safe_send_text(message.chat.id, "❌ Введи целое число секунд, например: 15", parse_mode=None)
             return
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["delay"] = sec
             save_welcome(data)
             admin_state = None
-            await message.answer(
+            await safe_send_text(
+                message.chat.id,
                 f"✅ Задержка <b>{sec} сек</b> сохранена.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
         return
 
     if mode == "delete_after":
-        idx = admin_state["idx"]
         try:
             sec = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer(
-                "❌ Введи целое число секунд, например: <code>60</code> или <code>0</code>",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
+            await safe_send_text(message.chat.id, "❌ Введи целое число секунд, например: 60 или 0", parse_mode=None)
             return
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["delete_after"] = sec
             save_welcome(data)
             admin_state = None
-            info = f"<b>{sec} сек</b>" if sec > 0 else "<b>выключено</b>"
-            await message.answer(
+            info = f"<b>{sec} сек</b>" if sec > 0 else "<b>выключено (история сохраняется)</b>"
+            await safe_send_text(
+                message.chat.id,
                 f"✅ Авто-удаление: {info}.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
         return
 
     if mode == "buttons":
-        idx = admin_state["idx"]
         raw = message.text.strip()
         buttons = []
         if raw != "-":
@@ -821,15 +877,15 @@ async def handle_admin_text_input(message: Message):
                     b_text, b_url = line.split("|", 1)
                     if b_text.strip() and b_url.strip():
                         buttons.append({"text": b_text.strip(), "url": b_url.strip()})
-        if 0 <= idx < len(data["messages"]):
+        if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
             data["messages"][idx]["buttons"] = buttons
             save_welcome(data)
             admin_state = None
-            await message.answer(
+            await safe_send_text(
+                message.chat.id,
                 f"✅ Кнопок сохранено: <b>{len(buttons)}</b>.",
-                parse_mode="HTML",
                 reply_markup=build_msg_menu_kb(data, idx),
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML",
             )
         return
 
@@ -837,10 +893,11 @@ async def handle_admin_text_input(message: Message):
         data["fomo"]["text"] = message.html_text or message.text
         save_welcome(data)
         admin_state = None
-        await message.answer(
+        await safe_send_text(
+            message.chat.id,
             "✅ Текст FOMO сохранён.",
             reply_markup=build_fomo_menu_kb(data),
-            link_preview_options=NO_PREVIEW,
+            parse_mode=None,
         )
         return
 
@@ -848,20 +905,16 @@ async def handle_admin_text_input(message: Message):
         try:
             mins = max(0, int(message.text.strip()))
         except ValueError:
-            await message.answer(
-                "❌ Введи целое число минут, например: <code>30</code>",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
+            await safe_send_text(message.chat.id, "❌ Введи целое число минут, например: 30", parse_mode=None)
             return
         data["fomo"]["delay"] = mins
         save_welcome(data)
         admin_state = None
-        await message.answer(
+        await safe_send_text(
+            message.chat.id,
             f"✅ Задержка FOMO: <b>{mins} мин</b>.",
-            parse_mode="HTML",
             reply_markup=build_fomo_menu_kb(data),
-            link_preview_options=NO_PREVIEW,
+            parse_mode="HTML",
         )
         return
 
@@ -873,13 +926,16 @@ async def handle_join_request(update: ChatJoinRequest):
         return
     settings = load_welcome()
     if not settings.get("enabled", False):
+        log(f"Заявка от user={update.from_user.id}, но приветствие выключено.")
         return
 
     user = update.from_user
     name = user.first_name or ""
     username = user.username or ""
+    messages = settings.get("messages", [])
+    log(f"Новая заявка от user={user.id} (@{username}), шагов в цепочке: {len(messages)}")
 
-    asyncio.create_task(run_chain(user.id, name, username, settings.get("messages", [])))
+    asyncio.create_task(run_chain(user.id, name, username, messages))
 
     fomo = settings.get("fomo", {})
     if fomo.get("enabled") and fomo.get("delay", 0) > 0:
@@ -906,34 +962,47 @@ async def handle_user_join(update: ChatMemberUpdated):
         save_json(PENDING_FILE, pending)
 
 
-async def run_chain(user_id, name, username, messages):
-    for msg in messages:
-        if not msg.get("enabled", True):
+async def run_chain(user_id: int, name: str, username: str, messages: list):
+    total = len(messages)
+    for idx, msg in enumerate(messages):
+        step_num = idx + 1
+        if not isinstance(msg, dict) or not msg.get("enabled", True):
+            log(f"user={user_id} шаг #{step_num}/{total}: пропущен (выключен)")
             continue
-        delay = float(msg.get("delay", 0) or 0)
+        try:
+            delay = max(0.0, float(msg.get("delay", 0) or 0))
+        except (ValueError, TypeError):
+            delay = 0.0
         if delay > 0:
+            log(f"user={user_id} шаг #{step_num}/{total}: ждём {delay} сек")
             await asyncio.sleep(delay)
-        await send_msg(user_id, msg, name, username)
+        try:
+            log(f"user={user_id} шаг #{step_num}/{total}: отправка")
+            await send_msg(user_id, msg, name, username)
+            log(f"user={user_id} шаг #{step_num}/{total}: отправлено")
+        except TelegramForbiddenError:
+            log(f"user={user_id} шаг #{step_num}/{total}: личка закрыта (не запускал бота), цепочка остановлена")
+            return
+        except Exception as e:
+            log(f"ОШИБКА user={user_id} шаг #{step_num}/{total}: {e}")
+    log(f"user={user_id}: цепочка завершена")
 
 
-async def run_fomo(user_id, name, username, delay, text):
-    await asyncio.sleep(delay)
+async def run_fomo(user_id: int, name: str, username: str, delay: float, text: str):
+    await asyncio.sleep(max(0.0, delay))
     pending = load_json(PENDING_FILE)
     if str(user_id) in pending:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="🔥 Занять место", url=INVITE_LINK)]]
         )
         try:
-            await bot.send_message(
-                user_id,
-                (text or "").replace("{name}", name),
-                reply_markup=kb,
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
+            await safe_send_text(user_id, (text or "").replace("{name}", name), reply_markup=kb, parse_mode="HTML")
+            log(f"user={user_id}: FOMO отправлено")
+        except TelegramForbiddenError:
+            log(f"user={user_id}: FOMO пропущено, личка закрыта")
         except Exception as e:
-            print(f"Ошибка FOMO: {e}")
-        del pending[str(user_id)]
+            log(f"Ошибка FOMO user={user_id}: {e}")
+        pending.pop(str(user_id), None)
         save_json(PENDING_FILE, pending)
 
 
@@ -953,9 +1022,16 @@ async def handle_save_welcome(request):
         )
     try:
         data = await request.json()
-        save_json(WELCOME_FILE, data)
+        if not isinstance(data, dict):
+            return web.json_response(
+                {"status": "error", "message": "Invalid JSON object"},
+                status=400,
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+        save_welcome(data)
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
+        log(f"Ошибка API /api/welcome: {e}")
         return web.json_response(
             {"status": "error", "message": str(e)},
             status=500,
@@ -976,15 +1052,16 @@ async def handle_test_welcome(request):
         data = await request.json()
         user_id = data.get("user_id")
         msg_data = data.get("message")
-        if int(user_id) != ADMIN_ID:
+        if user_id is None or int(user_id) != ADMIN_ID:
             return web.json_response(
                 {"status": "error"},
                 status=403,
                 headers={"Access-Control-Allow-Origin": "*"},
             )
-        await send_msg(user_id, msg_data, "Тест", "test")
+        await send_msg(ADMIN_ID, msg_data, "Тест", "test")
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
+        log(f"Ошибка API /api/test: {e}")
         return web.json_response(
             {"status": "error", "message": str(e)},
             status=500,
@@ -1006,6 +1083,7 @@ async def main():
     await site.start()
 
     await bot.delete_webhook(drop_pending_updates=True)
+    log("Бот запущен и готов к работе")
     await dp.start_polling(bot)
 
 
