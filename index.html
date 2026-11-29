@@ -75,11 +75,10 @@
 
     <script>
         const tg = window.Telegram.WebApp; tg.expand();
-        // Ссылка на твой новый сервис Railway (для приветствий)
+        // ССЫЛКА НА ТВОЙ СЕРВЕР RAILWAY (ПРИВЕТСТВИЯ)
         const API_URL = "https://worker-production-01e3.up.railway.app"; 
         let welcomeData = { enabled: false, messages: [], fomo: { enabled: false, delay: 0, text: "" } };
 
-        // 1. Загрузка данных
         async function fetchWelcome() {
             try {
                 const res = await fetch(`${API_URL}/api/welcome`);
@@ -96,7 +95,6 @@
             } catch (e) { console.error("Ошибка загрузки", e); }
         }
 
-        // 2. Отрисовка списка сообщений
         function renderWelcomeMessages() {
             const listEl = document.getElementById('welcome-messages-list');
             if (welcomeData.messages.length === 0) {
@@ -126,7 +124,7 @@
                         
                         <textarea onchange="updateMsgText(${index}, this.value)" placeholder="Текст сообщения...">${msg.text || ''}</textarea>
                         
-                        <input type="text" placeholder="Код медиа (отправь фото боту)" value="${msg.media_url || ''}" onchange="updateMsgMedia(${index}, this.value)">
+                        <input type="text" placeholder="Ссылки/коды медиа (через запятую)" value="${msg.media_url || ''}" onchange="updateMsgMedia(${index}, this.value)">
                         
                         <textarea placeholder="Кнопки (Текст | https://ссылка). Каждая с новой строки." onchange="updateMsgButtons(${index}, this.value)" style="min-height: 50px; font-size: 12px;">${btnString}</textarea>
                         
@@ -149,7 +147,7 @@
             setTimeout(() => { t.style.opacity = 0; }, 1500);
         }
 
-        // 3. FOMO (Последний шанс)
+        // FOMO
         function toggleFomo() {
             welcomeData.fomo.enabled = document.getElementById('fomo-enabled').checked;
             saveWelcome();
@@ -170,7 +168,7 @@
             });
         }
 
-        // 4. Действия с сообщениями
+        // Действия с сообщениями
         function toggleWelcome() { welcomeData.enabled = document.getElementById('welcome-enabled').checked; saveWelcome(); }
         function toggleMsg(index, checked) { welcomeData.messages[index].enabled = checked; saveWelcome(); }
         function addWelcomeMessage() { welcomeData.messages.push({ text: "Привет, {name}!", delay: 0, media_url: "", buttons: [], enabled: true }); saveWelcome(); }
@@ -187,7 +185,6 @@
             saveWelcome();
         }
 
-        // 5. Сохранение и принудительное обновление
         async function saveWelcome() {
             try {
                 const res = await fetch(`${API_URL}/api/welcome`, {
@@ -197,7 +194,7 @@
                 });
                 if (res.ok) {
                     showToast();
-                    await fetchWelcome(); // Принудительно перечитываем данные с сервера
+                    await fetchWelcome(); 
                 } else {
                     tg.showAlert("Ошибка сохранения на сервере");
                 }
