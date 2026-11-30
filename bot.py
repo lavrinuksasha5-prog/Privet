@@ -895,7 +895,7 @@ async def handle_callbacks(callback: CallbackQuery):
             admin_state = {"mode": "move_pos", "idx": idx}
             await safe_send_text(
                 callback.message.chat.id,
-                f"📍 Введи новый порядковый номер для <b>Сообщению #{idx + 1}</b> (от <code>1</code> до <code>{total}</code>):",
+                f"📍 Введи новый порядковый номер для <b>Сообщения #{idx + 1}</b> (от <code>1</code> до <code>{total}</code>):",
                 parse_mode="HTML",
             )
             await safe_answer_cb(callback)
@@ -916,8 +916,9 @@ async def handle_callbacks(callback: CallbackQuery):
             admin_state = {"mode": "text", "idx": idx}
             await safe_send_text(
                 callback.message.chat.id,
-                f"✏️ Отправь новый текст для <b>Сообщению #{idx + 1}</b>.\n"
-                "Можно прислать отформатированное сообщение или HTML (<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>). Переменные: <code>{name}</code>, <code>{username}</code>.",
+                f"✏️ Отправь новый текст для <b>Сообщения #{idx + 1}</b>.\n"
+                "Можно прислать отформатированное сообщение или HTML (<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>). Переменные: <code>{name}</code>, <code>{username}</code>.\n"
+                "Чтобы удалить текст — отправь <code>-</code>.",
                 parse_mode="HTML",
             )
             await safe_answer_cb(callback)
@@ -928,7 +929,7 @@ async def handle_callbacks(callback: CallbackQuery):
             admin_state = {"mode": "media", "idx": idx}
             await safe_send_text(
                 callback.message.chat.id,
-                f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщению #{idx + 1}</b>.",
+                f"🎬 Отправь <b>кружок</b>, <b>альбом (2–10 фото/видео)</b>, одно видео/фото или строку <code>file_id</code> через запятую для <b>Сообщения #{idx + 1}</b>.",
                 parse_mode="HTML",
             )
             await safe_answer_cb(callback)
@@ -939,7 +940,7 @@ async def handle_callbacks(callback: CallbackQuery):
             admin_state = {"mode": "delay", "idx": idx}
             await safe_send_text(
                 callback.message.chat.id,
-                f"⏱ Введи задержку в секундах (число) для <b>Сообщению #{idx + 1}</b>:",
+                f"⏱ Введи задержку в секундах (число) для <b>Сообщения #{idx + 1}</b>:",
                 parse_mode="HTML",
             )
             await safe_answer_cb(callback)
@@ -950,7 +951,7 @@ async def handle_callbacks(callback: CallbackQuery):
             admin_state = {"mode": "delete_after", "idx": idx}
             await safe_send_text(
                 callback.message.chat.id,
-                f"⏳ Через сколько секунд удалить <b>Сообщению #{idx + 1}</b> после отправки?\n"
+                f"⏳ Через сколько секунд удалить <b>Сообщение #{idx + 1}</b> после отправки?\n"
                 "Введи число секунд (например: <code>60</code>) или <code>0</code>, чтобы история не удалялась.",
                 parse_mode="HTML",
             )
@@ -1161,12 +1162,25 @@ async def handle_admin_text_input(message: Message):
 
     if mode == "text":
         if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
+            raw = (message.text or "").strip()
+            if raw == "-":
+                data["messages"][idx]["text"] = ""
+                save_welcome(data)
+                admin_state = None
+                await safe_send_text(
+                    message.chat.id,
+                    f"🗑 Текст для <b>Сообщения #{idx + 1}</b> удалён.",
+                    reply_markup=build_msg_menu_kb(data, idx),
+                    parse_mode="HTML",
+                )
+                return
+
             data["messages"][idx]["text"] = message.html_text or message.text
             save_welcome(data)
             admin_state = None
             await safe_send_text(
                 message.chat.id,
-                f"✅ Текст для <b>Сообщению #{idx + 1}</b> сохранён.",
+                f"✅ Текст для <b>Сообщения #{idx + 1}</b> сохранён.",
                 reply_markup=build_msg_menu_kb(data, idx),
                 parse_mode="HTML",
             )
@@ -1179,7 +1193,7 @@ async def handle_admin_text_input(message: Message):
             admin_state = None
             await safe_send_text(
                 message.chat.id,
-                f"✅ Медиа для <b>Сообщению #{idx + 1}</b> сохранено.",
+                f"✅ Медиа для <b>Сообщения #{idx + 1}</b> сохранено.",
                 reply_markup=build_msg_menu_kb(data, idx),
                 parse_mode="HTML",
             )
