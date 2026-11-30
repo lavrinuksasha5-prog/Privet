@@ -1,10 +1,12 @@
 import asyncio
 import json
 import os
+import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
 from aiogram.exceptions import (
@@ -25,7 +27,6 @@ from aiogram.types import (
     InputMediaVideo,
     LinkPreviewOptions,
 )
-from aiohttp import web
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("WELCOME_BOT_TOKEN")
@@ -36,6 +37,7 @@ ADMIN_ID = 8720671692
 
 MAX_SEND_ATTEMPTS = 5
 RETRY_DELAY_SEC = 1.5
+ALERT_COOLDOWN_SEC = 300
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения WELCOME_BOT_TOKEN")
@@ -47,21 +49,53 @@ data_dir = Path("/app/data")
 data_dir.mkdir(parents=True, exist_ok=True)
 WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
+STATS_FILE = data_dir / "stats.json"
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # Состояние ожидания ввода от админа:
-# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"fomo_text"|"fomo_delay", "idx": 0}
+# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"move_pos"|"insert_at"|"fomo_text"|"fomo_delay", "idx": 0}
 admin_state: dict | None = None
 
 # Буфер для сборки альбомов от админа
 admin_albums_buffer: dict[str, list[Message]] = defaultdict(list)
 admin_albums_tasks: dict[str, asyncio.Task] = {}
 
+# Анти-спам по техническим алертам: {key: last_ts}
+last_alert_ts: dict[str, float] = {}
+
 
 def log(msg: str):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
+
+async def send_tech_alert(alert_key: str, title: str, details: str):
+    now = time.monotonic()
+    prev = last_alert_ts.get(alert_key, 0.0)
+    if now - prev < ALERT_COOLDOWN_SEC:
+        return
+    last_alert_ts[alert_key] = now
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚨 Проверить бота", callback_data="tech_health_check")]
+        ]
+    )
+    text = (
+        f"🚨 <b>Технический сбой: {title}</b>\n"
+        f"<code>{details[:1200]}</code>"
+    )
+    try:
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=text,
+            reply_markup=kb,
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception as e:
+        log(f"Не удалось отправить тех-алерт админу: {e}")
 
 
 def load_welcome() -> dict:
@@ -74,6 +108,7 @@ def load_welcome() -> dict:
                     data = loaded
         except Exception as e:
             log(f"Ошибка чтения welcome.json: {e}")
+            asyncio.create_task(send_tech_alert("read_welcome", "Ошибка чтения welcome.json", str(e)))
 
     data.setdefault("enabled", False)
     if not isinstance(data.get("messages"), list):
@@ -97,10 +132,13 @@ def load_welcome() -> dict:
 
 def save_welcome(data: dict):
     try:
-        with open(WELCOME_FILE, "w", encoding="utf-8") as f:
+        tmp = WELCOME_FILE.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        tmp.replace(WELCOME_FILE)
     except Exception as e:
         log(f"Ошибка сохранения welcome.json: {e}")
+        asyncio.create_task(send_tech_alert("save_welcome", "Ошибка сохранения welcome.json", str(e)))
 
 
 def load_json(file: Path) -> dict:
@@ -112,15 +150,98 @@ def load_json(file: Path) -> dict:
                     return loaded
         except Exception as e:
             log(f"Ошибка чтения {file.name}: {e}")
+            asyncio.create_task(send_tech_alert(f"read_{file.name}", f"Ошибка чтения {file.name}", str(e)))
     return {}
 
 
 def save_json(file: Path, data: dict):
     try:
-        with open(file, "w", encoding="utf-8") as f:
+        tmp = file.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        tmp.replace(file)
     except Exception as e:
         log(f"Ошибка сохранения {file.name}: {e}")
+        asyncio.create_task(send_tech_alert(f"save_{file.name}", f"Ошибка сохранения {file.name}", str(e)))
+
+
+def load_stats() -> dict:
+    raw = load_json(STATS_FILE)
+    if not isinstance(raw.get("users"), dict):
+        raw["users"] = {}
+    return raw
+
+
+def save_stats(stats: dict):
+    save_json(STATS_FILE, stats)
+
+
+def record_chain_start(user_id: int):
+    stats = load_stats()
+    uid = str(user_id)
+    u = stats["users"].setdefault(uid, {"steps": [], "blocked": False})
+    u.setdefault("steps", [])
+    u.setdefault("blocked", False)
+    save_stats(stats)
+
+
+def record_step_delivered(user_id: int, step_num: int):
+    stats = load_stats()
+    uid = str(user_id)
+    u = stats["users"].setdefault(uid, {"steps": [], "blocked": False})
+    steps = u.setdefault("steps", [])
+    if step_num not in steps:
+        steps.append(step_num)
+        steps.sort()
+    save_stats(stats)
+
+
+def record_user_blocked(user_id: int):
+    stats = load_stats()
+    uid = str(user_id)
+    u = stats["users"].setdefault(uid, {"steps": [], "blocked": False})
+    u["blocked"] = True
+    save_stats(stats)
+
+
+def format_stats_text(welcome_data: dict) -> str:
+    stats = load_stats()
+    users = stats.get("users", {})
+    total_started = len(users)
+    if total_started == 0:
+        return "📊 <b>Статистика пока пуста</b>\nПользователей в цепочке ещё не было."
+
+    not_blocked_count = sum(1 for u in users.values() if not u.get("blocked", False))
+    not_blocked_pct = (not_blocked_count / total_started) * 100
+
+    msg_count = len(welcome_data.get("messages", []))
+    max_step_in_stats = 0
+    for u in users.values():
+        for s in u.get("steps", []):
+            if isinstance(s, int) and s > max_step_in_stats:
+                max_step_in_stats = s
+
+    total_steps_to_show = max(msg_count, max_step_in_stats)
+    lines = [
+        "📊 <b>Статистика цепочки</b>",
+        f"Всего стартовало: <b>{total_started}</b> (100%)",
+        f"Не заблокировали бота: <b>{not_blocked_count}</b> ({not_blocked_pct:.1f}%)",
+        "",
+    ]
+
+    for step in range(1, total_steps_to_show + 1):
+        got_all = sum(1 for u in users.values() if step in (u.get("steps") or []))
+        got_active = sum(
+            1 for u in users.values()
+            if step in (u.get("steps") or []) and not u.get("blocked", False)
+        )
+        pct_all = (got_all / total_started) * 100
+        pct_active = (got_active / total_started) * 100
+        lines.append(
+            f"• Шаг #{step}: <b>{got_all}</b> ({pct_all:.1f}%) | без блока: <b>{got_active}</b> ({pct_active:.1f}%)"
+        )
+
+    return "\n".join(lines)
 
 
 async def safe_answer_cb(callback: CallbackQuery, text: str | None = None, show_alert: bool = False):
@@ -179,34 +300,49 @@ def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
                 callback_data=f"msg_open:{idx}",
             )
         ])
-    rows.append([InlineKeyboardButton(text="➕ Добавить сообщение", callback_data="msg_add")])
-    rows.append([InlineKeyboardButton(text="🔥 Настройки FOMO", callback_data="fomo_open")])
+    rows.append([
+        InlineKeyboardButton(text="➕ В конец", callback_data="msg_add"),
+        InlineKeyboardButton(text="📥 Вставить на позицию", callback_data="msg_insert_prompt"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="📊 Статистика", callback_data="stats_open"),
+        InlineKeyboardButton(text="🔥 FOMO", callback_data="fomo_open"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_msg_menu_kb(data: dict, idx: int) -> InlineKeyboardMarkup:
     msg = data["messages"][idx]
+    total = len(data["messages"])
     active_txt = "🟢 Активно" if msg.get("enabled", True) else "⚪ Выключено"
     delay_val = msg.get("delay", 0)
     del_after = msg.get("delete_after", 0)
     del_label = f"⏳ Авто-удаление: {del_after}с" if del_after > 0 else "⏳ Авто-удаление: ВЫКЛ"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=active_txt, callback_data=f"msg_toggle:{idx}")],
-            [
-                InlineKeyboardButton(text="✏️ Текст", callback_data=f"msg_edit_text:{idx}"),
-                InlineKeyboardButton(text="🎬 Медиа / Кружок / Альбом", callback_data=f"msg_edit_media:{idx}"),
-            ],
-            [
-                InlineKeyboardButton(text=f"⏱ Задержка: {delay_val}с", callback_data=f"msg_edit_delay:{idx}"),
-                InlineKeyboardButton(text="🔗 Кнопки", callback_data=f"msg_edit_btns:{idx}"),
-            ],
-            [InlineKeyboardButton(text=del_label, callback_data=f"msg_edit_del_after:{idx}")],
-            [InlineKeyboardButton(text="👁 Протестировать", callback_data=f"msg_test:{idx}")],
-            [InlineKeyboardButton(text="🗑 Удалить сообщение", callback_data=f"msg_del:{idx}")],
-            [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data="menu_back")],
-        ]
-    )
+
+    nav_row = []
+    if idx > 0:
+        nav_row.append(InlineKeyboardButton(text="⬆️ Выше", callback_data=f"msg_move_up:{idx}"))
+    if idx < total - 1:
+        nav_row.append(InlineKeyboardButton(text="⬇️ Ниже", callback_data=f"msg_move_down:{idx}"))
+    nav_row.append(InlineKeyboardButton(text=f"📍 #{idx + 1}/{total}", callback_data=f"msg_move_pos:{idx}"))
+
+    rows = [
+        [InlineKeyboardButton(text=active_txt, callback_data=f"msg_toggle:{idx}")],
+        nav_row,
+        [
+            InlineKeyboardButton(text="✏️ Текст", callback_data=f"msg_edit_text:{idx}"),
+            InlineKeyboardButton(text="🎬 Медиа / Кружок / Альбом", callback_data=f"msg_edit_media:{idx}"),
+        ],
+        [
+            InlineKeyboardButton(text=f"⏱ Задержка: {delay_val}с", callback_data=f"msg_edit_delay:{idx}"),
+            InlineKeyboardButton(text="🔗 Кнопки", callback_data=f"msg_edit_btns:{idx}"),
+        ],
+        [InlineKeyboardButton(text=del_label, callback_data=f"msg_edit_del_after:{idx}")],
+        [InlineKeyboardButton(text="👁 Протестировать", callback_data=f"msg_test:{idx}")],
+        [InlineKeyboardButton(text="🗑 Удалить сообщение", callback_data=f"msg_del:{idx}")],
+        [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data="menu_back")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_fomo_menu_kb(data: dict) -> InlineKeyboardMarkup:
@@ -526,28 +662,46 @@ async def send_msg(
     name: str,
     username: str,
     step_label: str | None = None,
+    track_stats: bool = False,
+    step_num: int | None = None,
 ) -> bool:
     tag = f"user={chat_id}" + (f" {step_label}" if step_label else "")
+    last_err: Exception | None = None
+
     for attempt in range(1, MAX_SEND_ATTEMPTS + 1):
         try:
             log(f"{tag}: отправка (попытка {attempt}/{MAX_SEND_ATTEMPTS})")
             await send_msg_once(chat_id, msg_data, name, username)
             log(f"{tag}: отправлено")
+            if track_stats and step_num is not None:
+                record_step_delivered(chat_id, step_num)
             return True
         except TelegramForbiddenError:
             log(f"{tag}: личка закрыта (не запускал бота), пропускаем шаг")
+            if track_stats:
+                record_user_blocked(chat_id)
             return False
         except TelegramRetryAfter as e:
+            last_err = e
             wait_sec = max(float(e.retry_after), RETRY_DELAY_SEC)
             log(f"{tag}: flood wait {wait_sec} сек (попытка {attempt}/{MAX_SEND_ATTEMPTS})")
             if attempt < MAX_SEND_ATTEMPTS:
                 await asyncio.sleep(wait_sec)
         except Exception as e:
+            last_err = e
             log(f"ОШИБКА {tag} (попытка {attempt}/{MAX_SEND_ATTEMPTS}): {e}")
             if attempt < MAX_SEND_ATTEMPTS:
                 await asyncio.sleep(RETRY_DELAY_SEC)
 
     log(f"{tag}: не отправлено после {MAX_SEND_ATTEMPTS} попыток, идём дальше")
+    if track_stats and last_err is not None:
+        asyncio.create_task(
+            send_tech_alert(
+                f"send_fail_{step_num or 0}",
+                f"Провал отправки ({tag})",
+                f"{type(last_err).__name__}: {last_err}",
+            )
+        )
     return False
 
 
@@ -591,6 +745,53 @@ async def handle_callbacks(callback: CallbackQuery):
     data = load_welcome()
 
     try:
+        if cb_data == "tech_health_check":
+            me = await bot.get_me()
+            files_ok = WELCOME_FILE.exists() and data_dir.exists()
+            status_msg = (
+                f"✅ <b>Бот жив и отвечает</b>\n"
+                f"Bot: @{me.username} (<code>{me.id}</code>)\n"
+                f"Data dir: <code>{data_dir}</code> ({'OK' if files_ok else 'CHECK'})"
+            )
+            await safe_send_text(callback.message.chat.id, status_msg, parse_mode="HTML")
+            await safe_answer_cb(callback, "Проверка выполнена")
+            return
+
+        if cb_data == "stats_open":
+            txt = format_stats_text(data)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🔄 Обновить", callback_data="stats_open"),
+                        InlineKeyboardButton(text="🗑 Сбросить", callback_data="stats_reset"),
+                    ],
+                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")],
+                ]
+            )
+            await callback.message.edit_text(
+                txt,
+                parse_mode="HTML",
+                reply_markup=kb,
+                link_preview_options=NO_PREVIEW,
+            )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data == "stats_reset":
+            save_stats({"users": {}})
+            txt = format_stats_text(data)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")]]
+            )
+            await callback.message.edit_text(
+                txt,
+                parse_mode="HTML",
+                reply_markup=kb,
+                link_preview_options=NO_PREVIEW,
+            )
+            await safe_answer_cb(callback, "Статистика сброшена")
+            return
+
         if cb_data == "menu_back":
             admin_state = None
             await callback.message.edit_text(
@@ -625,7 +826,19 @@ async def handle_callbacks(callback: CallbackQuery):
                 reply_markup=build_msg_menu_kb(data, new_idx),
                 link_preview_options=NO_PREVIEW,
             )
-            await safe_answer_cb(callback, "Добавлено")
+            await safe_answer_cb(callback, "Добавлено в конец")
+            return
+
+        if cb_data == "msg_insert_prompt":
+            total = len(data["messages"])
+            admin_state = {"mode": "insert_at", "idx": total}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"📥 На какой номер вставить новое сообщение (от <code>1</code> до <code>{total + 1}</code>)?\n"
+                f"Например: <code>6</code> — новое сообщение встанет на 6-е место, а текущие 6+ сдвинутся вниз.",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
             return
 
         if cb_data.startswith("msg_open:"):
@@ -637,6 +850,54 @@ async def handle_callbacks(callback: CallbackQuery):
                     reply_markup=build_msg_menu_kb(data, idx),
                     link_preview_options=NO_PREVIEW,
                 )
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data.startswith("msg_move_up:"):
+            idx = int(cb_data.split(":")[1])
+            if 0 < idx < len(data["messages"]):
+                msgs = data["messages"]
+                msgs[idx - 1], msgs[idx] = msgs[idx], msgs[idx - 1]
+                save_welcome(data)
+                new_idx = idx - 1
+                await callback.message.edit_text(
+                    format_msg_summary(msgs[new_idx], new_idx),
+                    parse_mode="HTML",
+                    reply_markup=build_msg_menu_kb(data, new_idx),
+                    link_preview_options=NO_PREVIEW,
+                )
+                await safe_answer_cb(callback, f"Перемещено на #{new_idx + 1}")
+            else:
+                await safe_answer_cb(callback, "Уже в самом начале")
+            return
+
+        if cb_data.startswith("msg_move_down:"):
+            idx = int(cb_data.split(":")[1])
+            msgs = data["messages"]
+            if 0 <= idx < len(msgs) - 1:
+                msgs[idx + 1], msgs[idx] = msgs[idx], msgs[idx + 1]
+                save_welcome(data)
+                new_idx = idx + 1
+                await callback.message.edit_text(
+                    format_msg_summary(msgs[new_idx], new_idx),
+                    parse_mode="HTML",
+                    reply_markup=build_msg_menu_kb(data, new_idx),
+                    link_preview_options=NO_PREVIEW,
+                )
+                await safe_answer_cb(callback, f"Перемещено на #{new_idx + 1}")
+            else:
+                await safe_answer_cb(callback, "Уже в самом конце")
+            return
+
+        if cb_data.startswith("msg_move_pos:"):
+            idx = int(cb_data.split(":")[1])
+            total = len(data["messages"])
+            admin_state = {"mode": "move_pos", "idx": idx}
+            await safe_send_text(
+                callback.message.chat.id,
+                f"📍 Введи новый порядковый номер для <b>Сообщению #{idx + 1}</b> (от <code>1</code> до <code>{total}</code>):",
+                parse_mode="HTML",
+            )
             await safe_answer_cb(callback)
             return
 
@@ -788,6 +1049,7 @@ async def handle_callbacks(callback: CallbackQuery):
     except Exception as e:
         log(f"Ошибка обработки callback {cb_data!r}: {e}")
         await safe_answer_cb(callback)
+        asyncio.create_task(send_tech_alert("callback_err", "Ошибка callback в админке", f"{cb_data}: {e}"))
 
 
 @dp.message(F.video_note | F.video | F.photo | F.animation)
@@ -848,6 +1110,54 @@ async def handle_admin_text_input(message: Message):
     mode = admin_state.get("mode")
     data = load_welcome()
     idx = admin_state.get("idx", -1)
+
+    if mode == "insert_at":
+        try:
+            target_pos = int(message.text.strip())
+        except ValueError:
+            await safe_send_text(message.chat.id, "❌ Введи целое число позиции, например: 6", parse_mode=None)
+            return
+        msgs = data["messages"]
+        insert_idx = max(0, min(target_pos - 1, len(msgs)))
+        new_msg = {
+            "text": "Привет, {name}!",
+            "delay": 0,
+            "delete_after": 0,
+            "media_url": "",
+            "buttons": [],
+            "enabled": True,
+        }
+        msgs.insert(insert_idx, new_msg)
+        save_welcome(data)
+        admin_state = None
+        await safe_send_text(
+            message.chat.id,
+            f"✅ Новое сообщение добавлено на позицию <b>#{insert_idx + 1}</b>.",
+            reply_markup=build_msg_menu_kb(data, insert_idx),
+            parse_mode="HTML",
+        )
+        return
+
+    if mode == "move_pos":
+        try:
+            target_pos = int(message.text.strip())
+        except ValueError:
+            await safe_send_text(message.chat.id, "❌ Введи целое число позиции, например: 6", parse_mode=None)
+            return
+        msgs = data["messages"]
+        if isinstance(idx, int) and 0 <= idx < len(msgs):
+            item = msgs.pop(idx)
+            new_idx = max(0, min(target_pos - 1, len(msgs)))
+            msgs.insert(new_idx, item)
+            save_welcome(data)
+            admin_state = None
+            await safe_send_text(
+                message.chat.id,
+                f"✅ Сообщение перемещено на позицию <b>#{new_idx + 1}</b>.",
+                reply_markup=build_msg_menu_kb(data, new_idx),
+                parse_mode="HTML",
+            )
+        return
 
     if mode == "text":
         if isinstance(idx, int) and 0 <= idx < len(data["messages"]):
@@ -979,6 +1289,7 @@ async def handle_join_request(update: ChatJoinRequest):
     messages = settings.get("messages", [])
     log(f"Новая заявка от user={user.id} (@{username}), шагов в цепочке: {len(messages)}")
 
+    record_chain_start(user.id)
     asyncio.create_task(run_chain(user.id, name, username, messages))
 
     fomo = settings.get("fomo", {})
@@ -1009,30 +1320,36 @@ async def handle_user_join(update: ChatMemberUpdated):
 async def run_chain(user_id: int, name: str, username: str, messages: list):
     total = len(messages)
     sent_ok = 0
-    for idx, msg in enumerate(messages):
-        step_num = idx + 1
-        if not isinstance(msg, dict) or not msg.get("enabled", True):
-            log(f"user={user_id} шаг #{step_num}/{total}: пропущен (выключен)")
-            continue
-        try:
-            delay = max(0.0, float(msg.get("delay", 0) or 0))
-        except (ValueError, TypeError):
-            delay = 0.0
-        if delay > 0:
-            log(f"user={user_id} шаг #{step_num}/{total}: ждём {delay} сек")
-            await asyncio.sleep(delay)
+    try:
+        for idx, msg in enumerate(messages):
+            step_num = idx + 1
+            if not isinstance(msg, dict) or not msg.get("enabled", True):
+                log(f"user={user_id} шаг #{step_num}/{total}: пропущен (выключен)")
+                continue
+            try:
+                delay = max(0.0, float(msg.get("delay", 0) or 0))
+            except (ValueError, TypeError):
+                delay = 0.0
+            if delay > 0:
+                log(f"user={user_id} шаг #{step_num}/{total}: ждём {delay} сек")
+                await asyncio.sleep(delay)
 
-        ok = await send_msg(
-            user_id,
-            msg,
-            name,
-            username,
-            step_label=f"шаг #{step_num}/{total}",
-        )
-        if ok:
-            sent_ok += 1
+            ok = await send_msg(
+                user_id,
+                msg,
+                name,
+                username,
+                step_label=f"шаг #{step_num}/{total}",
+                track_stats=True,
+                step_num=step_num,
+            )
+            if ok:
+                sent_ok += 1
 
-    log(f"user={user_id}: цепочка завершена (доставлено шагов: {sent_ok}/{total})")
+        log(f"user={user_id}: цепочка завершена (доставлено шагов: {sent_ok}/{total})")
+    except Exception as e:
+        log(f"КРИТИЧЕСКАЯ ОШИБКА цепочки user={user_id}: {e}")
+        asyncio.create_task(send_tech_alert(f"chain_crash_{user_id}", "Упала цепочка отправки", f"user={user_id}: {e}"))
 
 
 async def run_fomo(user_id: int, name: str, username: str, delay: float, text: str):
@@ -1047,8 +1364,10 @@ async def run_fomo(user_id: int, name: str, username: str, delay: float, text: s
             log(f"user={user_id}: FOMO отправлено")
         except TelegramForbiddenError:
             log(f"user={user_id}: FOMO пропущено, личка закрыта")
+            record_user_blocked(user_id)
         except Exception as e:
             log(f"Ошибка FOMO user={user_id}: {e}")
+            asyncio.create_task(send_tech_alert("fomo_err", "Ошибка отправки FOMO", f"user={user_id}: {e}"))
         pending.pop(str(user_id), None)
         save_json(PENDING_FILE, pending)
 
@@ -1079,6 +1398,7 @@ async def handle_save_welcome(request):
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
         log(f"Ошибка API /api/welcome: {e}")
+        asyncio.create_task(send_tech_alert("api_save_welcome", "Ошибка API POST /api/welcome", str(e)))
         return web.json_response(
             {"status": "error", "message": str(e)},
             status=500,
@@ -1115,6 +1435,7 @@ async def handle_test_welcome(request):
         return web.json_response({"status": "ok"}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as e:
         log(f"Ошибка API /api/test: {e}")
+        asyncio.create_task(send_tech_alert("api_test", "Ошибка API POST /api/test", str(e)))
         return web.json_response(
             {"status": "error", "message": str(e)},
             status=500,
@@ -1135,9 +1456,17 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    log("Бот запущен и готов к работе")
-    await dp.start_polling(bot)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        log("Бот запущен и готов к работе")
+        await dp.start_polling(bot)
+    except Exception as e:
+        log(f"КРИТИЧЕСКИЙ СБОЙ POLLING: {e}")
+        await send_tech_alert("polling_crash", "Сбой основного цикла бота", str(e))
+        raise
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
