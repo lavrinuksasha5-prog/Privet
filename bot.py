@@ -38,6 +38,7 @@ ADMIN_ID = 8720671692
 MAX_SEND_ATTEMPTS = 5
 RETRY_DELAY_SEC = 1.5
 ALERT_COOLDOWN_SEC = 300
+VIDEO_NOTE_RECORD_SEC = 4.5
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения WELCOME_BOT_TOKEN")
@@ -264,10 +265,18 @@ async def safe_send_text(
     reply_markup: InlineKeyboardMarkup | None = None,
     parse_mode: str | None = "HTML",
 ) -> Message | None:
+    clean_text = (text or "").replace("\u200b", "").strip()
+    if not clean_text:
+        if reply_markup:
+            clean_text = "•"
+            parse_mode = None
+        else:
+            return None
+
     try:
         return await bot.send_message(
             chat_id=chat_id,
-            text=text,
+            text=clean_text,
             reply_markup=reply_markup,
             parse_mode=parse_mode,
             link_preview_options=NO_PREVIEW,
@@ -277,7 +286,7 @@ async def safe_send_text(
             log(f"HTML fallback для user={chat_id}: {e}")
             return await bot.send_message(
                 chat_id=chat_id,
-                text=text,
+                text=clean_text,
                 reply_markup=reply_markup,
                 parse_mode=None,
                 link_preview_options=NO_PREVIEW,
@@ -497,11 +506,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
     if not isinstance(msg_data, dict):
         return
 
-    text = (
+    raw_text = (
         (msg_data.get("text") or "")
         .replace("{name}", name or "")
         .replace("{username}", f"@{username}" if username else "")
     )
+    text = raw_text.replace("\u200b", "").strip()
     media_str = (msg_data.get("media_url") or "").strip()
     try:
         delete_after = max(0, int(msg_data.get("delete_after") or 0))
@@ -513,16 +523,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
 
     # Только текст / кнопки без медиа
     if not media_str:
-        if text:
-            m = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
-            if m:
-                sent_ids.append(m.message_id)
-        elif kb:
-            m = await bot.send_message(
-                chat_id=chat_id,
-                text="\u200b",
+        if text or kb:
+            m = await safe_send_text(
+                chat_id,
+                text,
                 reply_markup=kb,
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML" if text else None,
             )
             if m:
                 sent_ids.append(m.message_id)
@@ -564,8 +570,13 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
                 log(f"Ошибка извлечения {item}: {e}")
 
     if not resolved_items:
-        if text:
-            m = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
+        if text or kb:
+            m = await safe_send_text(
+                chat_id,
+                text,
+                reply_markup=kb,
+                parse_mode="HTML" if text else None,
+            )
             if m:
                 sent_ids.append(m.message_id)
                 if delete_after > 0:
@@ -576,25 +587,18 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
     if len(resolved_items) == 1 and resolved_items[0][1] == "video_note":
         note_ref = resolved_items[0][0]
         await safe_send_action(chat_id, ChatAction.RECORD_VIDEO_NOTE)
+        await asyncio.sleep(VIDEO_NOTE_RECORD_SEC)
         vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
         sent_ids.append(vn_msg.message_id)
-        if text:
+        if text or kb:
             extra_msg = await safe_send_text(
                 chat_id,
                 text,
                 reply_markup=kb,
-                parse_mode="HTML",
+                parse_mode="HTML" if text else None,
             )
             if extra_msg:
                 sent_ids.append(extra_msg.message_id)
-        elif kb:
-            btn_msg = await bot.send_message(
-                chat_id=chat_id,
-                text="\u200b",
-                reply_markup=kb,
-                link_preview_options=NO_PREVIEW,
-            )
-            sent_ids.append(btn_msg.message_id)
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
@@ -627,21 +631,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
             )
         sent_ids.append(m.message_id)
 
-        if not caption_fits and text:
+        if not caption_fits and (text or kb):
             m2 = await safe_send_text(
                 chat_id,
                 text,
                 reply_markup=kb,
-                parse_mode="HTML",
-            )
-            if m2:
-                sent_ids.append(m2.message_id)
-        elif not caption_fits and kb:
-            m2 = await bot.send_message(
-                chat_id=chat_id,
-                text="\u200b",
-                reply_markup=kb,
-                link_preview_options=NO_PREVIEW,
+                parse_mode="HTML" if text else None,
             )
             if m2:
                 sent_ids.append(m2.message_id)
@@ -665,16 +660,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
     album_msgs = await bot.send_media_group(chat_id=chat_id, media=media_group)
     sent_ids.extend(m.message_id for m in album_msgs)
 
-    if not caption_fits and text:
-        m2 = await safe_send_text(chat_id, text, reply_markup=kb, parse_mode="HTML")
-        if m2:
-            sent_ids.append(m2.message_id)
-    elif kb:
-        m2 = await bot.send_message(
-            chat_id=chat_id,
-            text="\u200b",
+    if (not caption_fits and text) or kb:
+        m2 = await safe_send_text(
+            chat_id,
+            text if not caption_fits else "",
             reply_markup=kb,
-            link_preview_options=NO_PREVIEW,
+            parse_mode="HTML" if (not caption_fits and text) else None,
         )
         if m2:
             sent_ids.append(m2.message_id)
