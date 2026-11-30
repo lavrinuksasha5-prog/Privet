@@ -51,11 +51,12 @@ data_dir.mkdir(parents=True, exist_ok=True)
 WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
 STATS_FILE = data_dir / "stats.json"
+START_PROMPTS_FILE = data_dir / "start_prompts.json"
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # Состояние ожидания ввода от админа:
-# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"move_pos"|"insert_at"|"fomo_text"|"fomo_delay", "idx": 0}
+# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"move_pos"|"insert_at"|"fomo_text"|"fomo_delay"|"start_prompt", "idx": 0}
 admin_state: dict | None = None
 
 # Буфер для сборки альбомов от админа
@@ -112,6 +113,7 @@ def load_welcome() -> dict:
             asyncio.create_task(send_tech_alert("read_welcome", "Ошибка чтения welcome.json", str(e)))
 
     data.setdefault("enabled", False)
+    data.setdefault("start_prompt_text", "")
     if not isinstance(data.get("messages"), list):
         data["messages"] = []
     if not isinstance(data.get("fomo"), dict):
@@ -164,6 +166,20 @@ def save_json(file: Path, data: dict):
     except Exception as e:
         log(f"Ошибка сохранения {file.name}: {e}")
         asyncio.create_task(send_tech_alert(f"save_{file.name}", f"Ошибка сохранения {file.name}", str(e)))
+
+
+def save_start_prompt_msg(user_id: int, chat_id: int, message_id: int):
+    prompts = load_json(START_PROMPTS_FILE)
+    prompts[str(user_id)] = {"chat_id": chat_id, "message_id": message_id}
+    save_json(START_PROMPTS_FILE, prompts)
+
+
+def pop_start_prompt_msg(user_id: int) -> dict | None:
+    prompts = load_json(START_PROMPTS_FILE)
+    entry = prompts.pop(str(user_id), None)
+    if entry is not None:
+        save_json(START_PROMPTS_FILE, prompts)
+    return entry if isinstance(entry, dict) else None
 
 
 def load_stats() -> dict:
@@ -698,8 +714,8 @@ async def send_msg(
             if track_stats and step_num is not None:
                 record_step_delivered(chat_id, step_num)
             return True
-        except TelegramForbiddenError:
-            log(f"{tag}: личка закрыта (не запускал бота), пропускаем шаг")
+        except TelegramForbiddenError as e:
+            log(f"{tag}: личка закрыта ({e}), пропускаем шаг")
             if track_stats:
                 record_user_blocked(chat_id)
             return False
@@ -728,12 +744,43 @@ async def send_msg(
 
 
 # --- КОМАНДЫ И КНОПКИ АДМИНА ---
+@dp.message(Command("start_prompt"))
+async def cmd_start_prompt(message: Message):
+    global admin_state
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    admin_state = {"mode": "start_prompt"}
+    await safe_send_text(
+        message.chat.id,
+        "✏️ Отправь текст подсказки/приглашения (который меняется на <code>✅ Готово</code> при нажатии /start) или <code>-</code>, чтобы очистить.",
+        parse_mode="HTML",
+    )
+
+
 @dp.message(Command("start"))
 @dp.message(Command("menu"))
 async def cmd_start(message: Message):
     if not message.from_user or message.from_user.id != ADMIN_ID:
-        await safe_send_text(message.chat.id, "Привет! Твоя заявка скоро будет рассмотрена.", parse_mode=None)
+        uid = message.from_user.id if message.from_user else message.chat.id
+        prompt_entry = pop_start_prompt_msg(uid)
+        updated_existing = False
+        if prompt_entry and prompt_entry.get("chat_id") and prompt_entry.get("message_id"):
+            try:
+                await bot.edit_message_text(
+                    chat_id=prompt_entry["chat_id"],
+                    message_id=prompt_entry["message_id"],
+                    text="✅ Готово",
+                    parse_mode=None,
+                    link_preview_options=NO_PREVIEW,
+                )
+                updated_existing = True
+            except Exception as e:
+                log(f"Не удалось изменить стартовое сообщение user={uid}: {e}")
+
+        if not updated_existing:
+            await safe_send_text(message.chat.id, "✅ Готово", parse_mode=None)
         return
+
     data = load_welcome()
     try:
         await bot.send_message(
@@ -790,13 +837,17 @@ async def handle_callbacks(callback: CallbackQuery):
                     [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")],
                 ]
             )
-            await callback.message.edit_text(
-                txt,
-                parse_mode="HTML",
-                reply_markup=kb,
-                link_preview_options=NO_PREVIEW,
-            )
-            await safe_answer_cb(callback)
+            try:
+                await callback.message.edit_text(
+                    txt,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
+            await safe_answer_cb(callback, "Обновлено")
             return
 
         if cb_data == "stats_reset":
@@ -805,22 +856,30 @@ async def handle_callbacks(callback: CallbackQuery):
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")]]
             )
-            await callback.message.edit_text(
-                txt,
-                parse_mode="HTML",
-                reply_markup=kb,
-                link_preview_options=NO_PREVIEW,
-            )
+            try:
+                await callback.message.edit_text(
+                    txt,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
             await safe_answer_cb(callback, "Статистика сброшена")
             return
 
         if cb_data == "menu_back":
             admin_state = None
-            await callback.message.edit_text(
-                "Список сообщений цепочки:",
-                reply_markup=build_main_menu_kb(data),
-                link_preview_options=NO_PREVIEW,
-            )
+            try:
+                await callback.message.edit_text(
+                    "Список сообщений цепочки:",
+                    reply_markup=build_main_menu_kb(data),
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
             await safe_answer_cb(callback)
             return
 
@@ -1070,6 +1129,9 @@ async def handle_callbacks(callback: CallbackQuery):
 
         await safe_answer_cb(callback)
     except Exception as e:
+        if "message is not modified" in str(e).lower():
+            await safe_answer_cb(callback)
+            return
         log(f"Ошибка обработки callback {cb_data!r}: {e}")
         await safe_answer_cb(callback)
         asyncio.create_task(send_tech_alert("callback_err", "Ошибка callback в админке", f"{cb_data}: {e}"))
@@ -1133,6 +1195,20 @@ async def handle_admin_text_input(message: Message):
     mode = admin_state.get("mode")
     data = load_welcome()
     idx = admin_state.get("idx", -1)
+
+    if mode == "start_prompt":
+        raw = (message.text or "").strip()
+        if raw == "-":
+            data["start_prompt_text"] = ""
+            save_welcome(data)
+            admin_state = None
+            await safe_send_text(message.chat.id, "🗑 Текст перед /start очищен.", parse_mode=None)
+            return
+        data["start_prompt_text"] = message.html_text or message.text
+        save_welcome(data)
+        admin_state = None
+        await safe_send_text(message.chat.id, "✅ Текст перед /start сохранён.", parse_mode=None)
+        return
 
     if mode == "insert_at":
         try:
@@ -1324,6 +1400,19 @@ async def handle_join_request(update: ChatJoinRequest):
     username = user.username or ""
     messages = settings.get("messages", [])
     log(f"Новая заявка от user={user.id} (@{username}), шагов в цепочке: {len(messages)}")
+
+    prompt_tpl = (settings.get("start_prompt_text") or "").strip()
+    if prompt_tpl:
+        try:
+            prompt_msg = await safe_send_text(
+                user.id,
+                prompt_tpl.replace("{name}", name).replace("{username}", f"@{username}" if username else ""),
+                parse_mode="HTML",
+            )
+            if prompt_msg:
+                save_start_prompt_msg(user.id, prompt_msg.chat.id, prompt_msg.message_id)
+        except Exception as e:
+            log(f"Не удалось отправить стартовую подсказку user={user.id}: {e}")
 
     record_chain_start(user.id)
     asyncio.create_task(run_chain(user.id, name, username, messages))
