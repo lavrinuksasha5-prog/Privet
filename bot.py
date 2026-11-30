@@ -588,14 +588,18 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
         note_ref = resolved_items[0][0]
         await safe_send_action(chat_id, ChatAction.RECORD_VIDEO_NOTE)
         await asyncio.sleep(VIDEO_NOTE_RECORD_SEC)
-        vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
+        vn_msg = await bot.send_video_note(
+            chat_id=chat_id,
+            video_note=note_ref,
+            reply_markup=kb if not text else None,
+        )
         sent_ids.append(vn_msg.message_id)
-        if text or kb:
+        if text:
             extra_msg = await safe_send_text(
                 chat_id,
                 text,
                 reply_markup=kb,
-                parse_mode="HTML" if text else None,
+                parse_mode="HTML",
             )
             if extra_msg:
                 sent_ids.append(extra_msg.message_id)
