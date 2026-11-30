@@ -518,7 +518,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
             if m:
                 sent_ids.append(m.message_id)
         elif kb:
-            m = await safe_send_text(chat_id, "👇", reply_markup=kb, parse_mode=None)
+            m = await bot.send_message(
+                chat_id=chat_id,
+                text="\u200b",
+                reply_markup=kb,
+                link_preview_options=NO_PREVIEW,
+            )
             if m:
                 sent_ids.append(m.message_id)
         if delete_after > 0 and sent_ids:
@@ -573,15 +578,23 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
         await safe_send_action(chat_id, ChatAction.RECORD_VIDEO_NOTE)
         vn_msg = await bot.send_video_note(chat_id=chat_id, video_note=note_ref)
         sent_ids.append(vn_msg.message_id)
-        if text or kb:
+        if text:
             extra_msg = await safe_send_text(
                 chat_id,
-                text or "👇",
+                text,
                 reply_markup=kb,
-                parse_mode="HTML" if text else None,
+                parse_mode="HTML",
             )
             if extra_msg:
                 sent_ids.append(extra_msg.message_id)
+        elif kb:
+            btn_msg = await bot.send_message(
+                chat_id=chat_id,
+                text="\u200b",
+                reply_markup=kb,
+                link_preview_options=NO_PREVIEW,
+            )
+            sent_ids.append(btn_msg.message_id)
         if delete_after > 0 and sent_ids:
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
@@ -614,12 +627,21 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
             )
         sent_ids.append(m.message_id)
 
-        if not caption_fits and (text or kb):
+        if not caption_fits and text:
             m2 = await safe_send_text(
                 chat_id,
-                text or "👇",
+                text,
                 reply_markup=kb,
-                parse_mode="HTML" if text else None,
+                parse_mode="HTML",
+            )
+            if m2:
+                sent_ids.append(m2.message_id)
+        elif not caption_fits and kb:
+            m2 = await bot.send_message(
+                chat_id=chat_id,
+                text="\u200b",
+                reply_markup=kb,
+                link_preview_options=NO_PREVIEW,
             )
             if m2:
                 sent_ids.append(m2.message_id)
@@ -648,7 +670,12 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
         if m2:
             sent_ids.append(m2.message_id)
     elif kb:
-        m2 = await safe_send_text(chat_id, "👇", reply_markup=kb, parse_mode=None)
+        m2 = await bot.send_message(
+            chat_id=chat_id,
+            text="\u200b",
+            reply_markup=kb,
+            link_preview_options=NO_PREVIEW,
+        )
         if m2:
             sent_ids.append(m2.message_id)
 
