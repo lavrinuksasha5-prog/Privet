@@ -3,7 +3,7 @@ import json
 import os
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiohttp import web
@@ -14,7 +14,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
+from aiogram.filters import Command
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -35,6 +35,11 @@ SOURCE_CHANNEL_ID = -1004306238403
 INVITE_LINK = "https://t.me/+x3Ng-8RSvzkyOTM6"
 ADMIN_ID = 8720671692
 
+# Часовой пояс для суточного отчёта в 07:00 (UTC+2 — Киев/Одесса)
+TZ = timezone(timedelta(hours=2))
+DAILY_REPORT_HOUR = 7
+DAILY_REPORT_MINUTE = 0
+
 MAX_SEND_ATTEMPTS = 5
 RETRY_DELAY_SEC = 1.5
 ALERT_COOLDOWN_SEC = 300
@@ -52,6 +57,7 @@ WELCOME_FILE = data_dir / "welcome.json"
 PENDING_FILE = data_dir / "pending.json"
 STATS_FILE = data_dir / "stats.json"
 START_PROMPTS_FILE = data_dir / "start_prompts.json"
+DAILY_SUBS_FILE = data_dir / "daily_subs.json"
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -68,7 +74,7 @@ last_alert_ts: dict[str, float] = {}
 
 
 def log(msg: str):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
 
 
@@ -190,6 +196,123 @@ def pop_start_prompt_msg(user_id: int) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
+# --- СУТОЧНАЯ СТАТИСТИКА ПОДПИСОК/ОТПИСОК (С 07:00) ---
+def get_today_7am(now: datetime | None = None) -> datetime:
+    cur = now or datetime.now(TZ)
+    anchor = cur.replace(
+        hour=DAILY_REPORT_HOUR, minute=DAILY_REPORT_MINUTE, second=0, microsecond=0
+    )
+    if cur < anchor:
+        anchor -= timedelta(days=1)
+    return anchor
+
+
+def load_daily_subs() -> dict:
+    raw = load_json(DAILY_SUBS_FILE)
+    anchor_ts = get_today_7am().timestamp()
+    stored_anchor = raw.get("anchor_ts")
+
+    # Если начались новые сутки (после 07:00) — автоматически начинаем новый период
+    if not isinstance(stored_anchor, (int, float)) or stored_anchor < anchor_ts:
+        fresh = {
+            "anchor_ts": anchor_ts,
+            "joined": {},
+            "left_from_today": [],
+            "all_left_today": [],
+        }
+        save_json(DAILY_SUBS_FILE, fresh)
+        return fresh
+
+    if not isinstance(raw.get("joined"), dict):
+        raw["joined"] = {}
+    if not isinstance(raw.get("left_from_today"), list):
+        raw["left_from_today"] = []
+    if not isinstance(raw.get("all_left_today"), list):
+        raw["all_left_today"] = []
+    return raw
+
+
+def save_daily_subs(data: dict):
+    save_json(DAILY_SUBS_FILE, data)
+
+
+def record_channel_join(user_id: int):
+    now = datetime.now(TZ)
+    d = load_daily_subs()
+    uid = str(user_id)
+    d["joined"][uid] = now.timestamp()
+    if uid in d["left_from_today"]:
+        d["left_from_today"].remove(uid)
+    save_daily_subs(d)
+
+
+def record_channel_leave(user_id: int):
+    d = load_daily_subs()
+    uid = str(user_id)
+    # Все сегодняшние отписки (включая старых подписчиков)
+    if uid not in d["all_left_today"]:
+        d["all_left_today"].append(uid)
+    # Отписки только среди тех, кто зашёл именно сегодня с 07:00
+    if uid in d["joined"] and uid not in d["left_from_today"]:
+        d["left_from_today"].append(uid)
+    save_daily_subs(d)
+
+
+def build_today_subs_report() -> str:
+    anchor = get_today_7am()
+    d = load_daily_subs()
+
+    joined_today = d.get("joined", {})
+    left_from_today = [uid for uid in d.get("left_from_today", []) if uid in joined_today]
+    all_left_today = d.get("all_left_today", [])
+
+    total_joined = len(joined_today)
+    left_today_cnt = len(left_from_today)
+    stayed_today = max(0, total_joined - left_today_cnt)
+    all_left_cnt = len(all_left_today)
+    churn_pct = (left_today_cnt / total_joined * 100) if total_joined > 0 else 0.0
+
+    return (
+        f"📅 <b>Подписки и отписки (с {anchor.strftime('%d.%m %H:%M')})</b>\n\n"
+        f"➕ Зашло сегодня: <b>{total_joined}</b>\n"
+        f"🚪 Вышло из сегодняшних: <b>{left_today_cnt}</b> ({churn_pct:.1f}%)\n"
+        f"✅ Осталось из сегодняшних: <b>{stayed_today}</b>\n"
+        f"📉 Всего отписок с 07:00: <b>{all_left_cnt}</b>"
+    )
+
+
+async def daily_7am_reporter():
+    while True:
+        try:
+            now = datetime.now(TZ)
+            target = now.replace(
+                hour=DAILY_REPORT_HOUR, minute=DAILY_REPORT_MINUTE, second=0, microsecond=0
+            )
+            if now >= target:
+                target += timedelta(days=1)
+
+            sleep_sec = max(1.0, (target - now).total_seconds())
+            await asyncio.sleep(sleep_sec)
+
+            report_text = build_today_subs_report()
+            await safe_send_text(ADMIN_ID, report_text, parse_mode="HTML")
+
+            # Открываем новый суточный период с 07:00
+            new_anchor = get_today_7am(datetime.now(TZ) + timedelta(seconds=2))
+            save_daily_subs({
+                "anchor_ts": new_anchor.timestamp(),
+                "joined": {},
+                "left_from_today": [],
+                "all_left_today": [],
+            })
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log(f"Ошибка ежедневного отчёта в 07:00: {e}")
+            await asyncio.sleep(30)
+
+
+# --- СТАТИСТИКА ЦЕПОЧКИ ---
 def load_stats() -> dict:
     raw = load_json(STATS_FILE)
     if not isinstance(raw.get("users"), dict):
@@ -346,6 +469,9 @@ def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
     ])
     rows.append([
         InlineKeyboardButton(text="📊 Статистика", callback_data="stats_open"),
+        InlineKeyboardButton(text="📅 Подписки за день", callback_data="today_subs_open"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="🔥 FOMO", callback_data="fomo_open"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -577,7 +703,6 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
     sent_ids: list[int] = []
     kb = build_buttons_kb(msg_data.get("buttons"))
 
-    # Только текст / кнопки без медиа
     if not media_str:
         if text or kb:
             m = await safe_send_text(
@@ -639,7 +764,6 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
                     asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
-    # Если единственный элемент — кружок (video_note)
     if len(resolved_items) == 1 and resolved_items[0][1] == "video_note":
         note_ref = resolved_items[0][0]
         await safe_send_action(chat_id, ChatAction.RECORD_VIDEO_NOTE)
@@ -663,7 +787,6 @@ async def send_msg_once(chat_id: int, msg_data: dict, name: str, username: str):
             asyncio.create_task(schedule_delete_messages(chat_id, sent_ids, delete_after))
         return
 
-    # Фильтруем только фото/видео для одиночного медиа или альбома
     pv_items = [(ref, mtype) for ref, mtype in resolved_items if mtype in ("photo", "video")][:10]
     if not pv_items:
         return
@@ -784,6 +907,13 @@ async def send_msg(
 
 
 # --- КОМАНДЫ И КНОПКИ АДМИНА ---
+@dp.message(Command("today_stats"))
+async def cmd_today_stats(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    await safe_send_text(message.chat.id, build_today_subs_report(), parse_mode="HTML")
+
+
 @dp.message(Command("start_prompt"))
 async def cmd_start_prompt(message: Message):
     global admin_state
@@ -864,6 +994,28 @@ async def handle_callbacks(callback: CallbackQuery):
             )
             await safe_send_text(callback.message.chat.id, status_msg, parse_mode="HTML")
             await safe_answer_cb(callback, "Проверка выполнена")
+            return
+
+        # --- СУТОЧНАЯ СТАТИСТИКА ПОДПИСОК/ОТПИСОК ---
+        if cb_data == "today_subs_open":
+            txt = build_today_subs_report()
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Обновить", callback_data="today_subs_open")],
+                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")],
+                ]
+            )
+            try:
+                await callback.message.edit_text(
+                    txt,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
+            await safe_answer_cb(callback, "Обновлено")
             return
 
         # --- АВТОПРИЁМ CALLBACKS ---
@@ -1483,7 +1635,7 @@ async def handle_admin_text_input(message: Message):
         return
 
 
-# --- ЛОГИКА ПРИВЕТСТВИЙ И АВТОПРИЁМА ---
+# --- ЛОГИКА ПРИВЕТСТВИЙ, АВТОПРИЁМА И ПОДПИСОК ---
 async def run_auto_approve(update: ChatJoinRequest, delay_sec: int):
     user_id = update.from_user.id
     username = update.from_user.username or ""
@@ -1547,7 +1699,7 @@ async def handle_join_request(update: ChatJoinRequest):
         pending[str(user.id)] = {
             "name": name,
             "username": username,
-            "time": datetime.now().timestamp(),
+            "time": datetime.now(TZ).timestamp(),
         }
         save_json(PENDING_FILE, pending)
         asyncio.create_task(
@@ -1555,15 +1707,29 @@ async def handle_join_request(update: ChatJoinRequest):
         )
 
 
-@dp.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION))
-async def handle_user_join(update: ChatMemberUpdated):
+@dp.chat_member()
+async def handle_chat_member_changes(update: ChatMemberUpdated):
     if update.chat.id != SOURCE_CHANNEL_ID:
         return
-    user_id = str(update.new_chat_member.user.id)
-    pending = load_json(PENDING_FILE)
-    if user_id in pending:
-        del pending[user_id]
-        save_json(PENDING_FILE, pending)
+
+    old_status = update.old_chat_member.status
+    new_status = update.new_chat_member.status
+    user = update.new_chat_member.user
+
+    active_statuses = {"member", "restricted"}
+    left_statuses = {"left", "kicked"}
+
+    if old_status not in active_statuses and new_status in active_statuses:
+        record_channel_join(user.id)
+        log(f"Канал: зашёл user={user.id}")
+        uid_str = str(user.id)
+        pending = load_json(PENDING_FILE)
+        if uid_str in pending:
+            del pending[uid_str]
+            save_json(PENDING_FILE, pending)
+    elif old_status in active_statuses and new_status in left_statuses:
+        record_channel_leave(user.id)
+        log(f"Канал: вышел user={user.id}")
 
 
 async def run_chain(user_id: int, name: str, username: str, messages: list):
@@ -1705,15 +1871,18 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
+    report_task = asyncio.create_task(daily_7am_reporter())
+
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         log("Бот запущен и готов к работе")
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except Exception as e:
         log(f"КРИТИЧЕСКИЙ СБОЙ POLLING: {e}")
         await send_tech_alert("polling_crash", "Сбой основного цикла бота", str(e))
         raise
     finally:
+        report_task.cancel()
         await runner.cleanup()
         await bot.session.close()
 
