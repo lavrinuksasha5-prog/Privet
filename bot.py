@@ -56,7 +56,7 @@ START_PROMPTS_FILE = data_dir / "start_prompts.json"
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # Состояние ожидания ввода от админа:
-# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"move_pos"|"insert_at"|"fomo_text"|"fomo_delay"|"start_prompt", "idx": 0}
+# {"mode": "text"|"media"|"delay"|"buttons"|"delete_after"|"move_pos"|"insert_at"|"fomo_text"|"fomo_delay"|"start_prompt"|"approve_delay", "idx": 0}
 admin_state: dict | None = None
 
 # Буфер для сборки альбомов от админа
@@ -121,6 +121,14 @@ def load_welcome() -> dict:
     data["fomo"].setdefault("enabled", False)
     data["fomo"].setdefault("delay", 0)
     data["fomo"].setdefault("text", "")
+
+    if not isinstance(data.get("auto_approve"), dict):
+        data["auto_approve"] = {"enabled": False, "delay": 0}
+    data["auto_approve"].setdefault("enabled", False)
+    try:
+        data["auto_approve"]["delay"] = max(0, int(data["auto_approve"].get("delay") or 0))
+    except (ValueError, TypeError):
+        data["auto_approve"]["delay"] = 0
 
     for m in data["messages"]:
         if isinstance(m, dict):
@@ -312,8 +320,15 @@ async def safe_send_text(
 
 def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
     status_label = "✅ Приветствие: ВКЛ" if data.get("enabled") else "⛔ Приветствие: ВЫКЛ"
+    aa = data.get("auto_approve", {})
+    aa_label = (
+        f"🤖 Автоприём: ВКЛ ({aa.get('delay', 0)}с)"
+        if aa.get("enabled")
+        else f"🤖 Автоприём: ВЫКЛ ({aa.get('delay', 0)}с)"
+    )
     rows = [
         [InlineKeyboardButton(text=status_label, callback_data="toggle_main")],
+        [InlineKeyboardButton(text=aa_label, callback_data="approve_open")],
     ]
     for idx, msg in enumerate(data.get("messages", [])):
         mark = "🟢" if msg.get("enabled", True) else "⚪"
@@ -334,6 +349,31 @@ def build_main_menu_kb(data: dict) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🔥 FOMO", callback_data="fomo_open"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_approve_menu_kb(data: dict) -> InlineKeyboardMarkup:
+    aa = data.get("auto_approve", {})
+    status_txt = "✅ Автоприём: ВКЛ" if aa.get("enabled") else "⛔ Автоприём: ВЫКЛ"
+    delay_sec = aa.get("delay", 0)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=status_txt, callback_data="approve_toggle")],
+            [InlineKeyboardButton(text=f"⏱ Задержка: {delay_sec} сек", callback_data="approve_edit_delay")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_back")],
+        ]
+    )
+
+
+def format_approve_summary(data: dict) -> str:
+    aa = data.get("auto_approve", {})
+    enabled_str = "<b>ВКЛ</b>" if aa.get("enabled") else "<b>ВЫКЛ</b>"
+    delay_sec = aa.get("delay", 0)
+    delay_str = f"<b>{delay_sec} сек</b>" if delay_sec > 0 else "<b>сразу (0 сек)</b>"
+    return (
+        "🤖 <b>Настройки автоприёма заявок</b>\n\n"
+        f"<b>Статус:</b> {enabled_str}\n"
+        f"<b>Задержка перед приёмом:</b> {delay_str}"
+    )
 
 
 def build_msg_menu_kb(data: dict, idx: int) -> InlineKeyboardMarkup:
@@ -826,6 +866,47 @@ async def handle_callbacks(callback: CallbackQuery):
             await safe_answer_cb(callback, "Проверка выполнена")
             return
 
+        # --- АВТОПРИЁМ CALLBACKS ---
+        if cb_data == "approve_open":
+            try:
+                await callback.message.edit_text(
+                    format_approve_summary(data),
+                    parse_mode="HTML",
+                    reply_markup=build_approve_menu_kb(data),
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
+            await safe_answer_cb(callback)
+            return
+
+        if cb_data == "approve_toggle":
+            data["auto_approve"]["enabled"] = not data["auto_approve"].get("enabled", False)
+            save_welcome(data)
+            try:
+                await callback.message.edit_text(
+                    format_approve_summary(data),
+                    parse_mode="HTML",
+                    reply_markup=build_approve_menu_kb(data),
+                    link_preview_options=NO_PREVIEW,
+                )
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
+            await safe_answer_cb(callback, "Обновлено")
+            return
+
+        if cb_data == "approve_edit_delay":
+            admin_state = {"mode": "approve_delay"}
+            await safe_send_text(
+                callback.message.chat.id,
+                "⏱ Введи задержку автоприёма в секундах (целое число, например: <code>0</code>, <code>1</code> или <code>20</code>):",
+                parse_mode="HTML",
+            )
+            await safe_answer_cb(callback)
+            return
+
         if cb_data == "stats_open":
             txt = format_stats_text(data)
             kb = InlineKeyboardMarkup(
@@ -1196,6 +1277,23 @@ async def handle_admin_text_input(message: Message):
     data = load_welcome()
     idx = admin_state.get("idx", -1)
 
+    if mode == "approve_delay":
+        try:
+            sec = max(0, int(message.text.strip()))
+        except ValueError:
+            await safe_send_text(message.chat.id, "❌ Введи целое число секунд, например: 1 или 20", parse_mode=None)
+            return
+        data["auto_approve"]["delay"] = sec
+        save_welcome(data)
+        admin_state = None
+        await safe_send_text(
+            message.chat.id,
+            f"✅ Задержка автоприёма: <b>{sec} сек</b>.",
+            reply_markup=build_approve_menu_kb(data),
+            parse_mode="HTML",
+        )
+        return
+
     if mode == "start_prompt":
         raw = (message.text or "").strip()
         if raw == "-":
@@ -1385,19 +1483,45 @@ async def handle_admin_text_input(message: Message):
         return
 
 
-# --- ЛОГИКА ПРИВЕТСТВИЙ ---
+# --- ЛОГИКА ПРИВЕТСТВИЙ И АВТОПРИЁМА ---
+async def run_auto_approve(update: ChatJoinRequest, delay_sec: int):
+    user_id = update.from_user.id
+    username = update.from_user.username or ""
+    try:
+        if delay_sec > 0:
+            log(f"user={user_id} (@{username}): автоприём через {delay_sec} сек")
+            await asyncio.sleep(delay_sec)
+        await update.approve()
+        log(f"user={user_id} (@{username}): заявка одобрена автоматически")
+    except TelegramBadRequest as e:
+        log(f"Не удалось одобрить заявку user={user_id}: {e}")
+    except Exception as e:
+        log(f"Ошибка автоприёма user={user_id}: {e}")
+        asyncio.create_task(send_tech_alert("approve_err", "Ошибка автоприёма заявки", f"user={user_id}: {e}"))
+
+
 @dp.chat_join_request()
 async def handle_join_request(update: ChatJoinRequest):
     if update.chat.id != SOURCE_CHANNEL_ID:
         return
-    settings = load_welcome()
-    if not settings.get("enabled", False):
-        log(f"Заявка от user={update.from_user.id}, но приветствие выключено.")
-        return
 
+    settings = load_welcome()
     user = update.from_user
     name = user.first_name or ""
     username = user.username or ""
+
+    aa = settings.get("auto_approve", {})
+    if aa.get("enabled"):
+        try:
+            aa_delay = max(0, int(aa.get("delay") or 0))
+        except (ValueError, TypeError):
+            aa_delay = 0
+        asyncio.create_task(run_auto_approve(update, aa_delay))
+
+    if not settings.get("enabled", False):
+        log(f"Заявка от user={user.id}, но приветствие выключено.")
+        return
+
     messages = settings.get("messages", [])
     log(f"Новая заявка от user={user.id} (@{username}), шагов в цепочке: {len(messages)}")
 
