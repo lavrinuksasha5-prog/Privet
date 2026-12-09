@@ -31,7 +31,7 @@ from aiogram.types import (
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("WELCOME_BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080))
-SOURCE_CHANNEL_ID = -1004306238403
+SOURCE_CHANNEL_ID = -1004317755074
 INVITE_LINK = "https://t.me/+x3Ng-8RSvzkyOTM6"
 ADMIN_ID = 8720671692
 
